@@ -1,6 +1,7 @@
 /*
   rdesktop: A Remote Desktop Protocol client.
   User interface services - Amiga
+  Copyright (C) Martin Blom 2001-2005
   Copyright (C) Matthew Chapman 1999-2000
    
   This program is free software; you can redistribute it and/or modify
@@ -18,6 +19,15 @@
   Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA.
 */
 
+#include "config.h"
+
+#ifdef __amigaos4__
+# include <devices/timer.h>
+# include <intuition/gadgetclass.h>
+# include <intuition/imageclass.h>
+# define ETI_Iconify 1000
+#endif
+
 #include "rdesktop.h"
 
 #undef BOOL
@@ -27,10 +37,27 @@
 #include <errno.h>
 #include <stdlib.h>
 
-#include <ix.h>
+#if defined(__amigaos4__)
+# include <unistd.h>
+# include <time.h>
+# include <proto/bsdsocket.h>
+#elif defined(__libnix__)
+#  include <libnix.h>
+#elif defined(__ixemul__)
+# include <ix.h>
+#else
+# error I need OS4, ixemul or libnix!
+#endif
 
 #include <cybergraphx/cybergraphics.h>
+#include <exec/execbase.h>
 #include <exec/memory.h>
+#ifdef HAVE_DEVICES_NEWMOUSE_H
+# include <devices/newmouse.h>
+#endif
+#ifdef HAVE_DEVICES_RAWKEYCODES_H
+# include <devices/rawkeycodes.h>
+#endif
 #include <graphics/displayinfo.h>
 #include <graphics/gfxbase.h>
 #include <graphics/gfxmacros.h>
@@ -39,6 +66,9 @@
 #include <intuition/intuition.h>
 #include <intuition/pointerclass.h>
 #include <libraries/asl.h>
+#ifdef HAVE_NEWMOUSE_H
+# include <newmouse.h>
+#endif
 #include <workbench/workbench.h>
 #include <proto/asl.h>
 #include <proto/cybergraphics.h>
@@ -46,8 +76,17 @@
 #undef GetOutlinePen // I get an annoying warning if this is defined
 #include <proto/graphics.h>
 #include <proto/intuition.h>
+#include <proto/keymap.h>
 #include <proto/layers.h>
 #include <proto/wb.h>
+
+#ifdef __MORPHOS__
+# include <intuition/extensions.h>
+#endif
+
+#include "amiga_clipboard.h"
+
+#define TRACEFUNC printf("%s()\n", __func__);
 
 extern int  g_width;
 extern int  g_height;
@@ -69,18 +108,39 @@ struct DiskObject* amiga_icon = NULL;
 static struct MsgPort* amiga_wb_port  = NULL;
 static struct AppIcon* amiga_app_icon = NULL;
 
-static USHORT         amiga_solid_pattern  = ~0;
-static UWORD          amiga_last_qualifier = 0;
-static HCURSOR        amiga_last_cursor    = NULL;
-static HCURSOR        amiga_null_cursor    = NULL;
-static struct Screen* amiga_pubscreen      = NULL;
-static ULONG          amiga_bpp            = 8;
-static struct Screen* amiga_screen         = NULL;
-static UBYTE*         amiga_backup         = NULL;
-static struct Window* amiga_window         = NULL;
-static struct Region* amiga_old_region     = NULL;
+static BOOL           amiga_is_morphos         = FALSE;
+static BOOL           amiga_is_amithlon        = FALSE;
+static BOOL           amiga_is_os4             = FALSE;
+
+static UWORD          amiga_last_qualifier     = 0;
+static BOOL           amiga_numlock            = TRUE;  // default state is on
+static BOOL           amiga_scrolllock         = FALSE; // default state is off
+static BOOL           amiga_capslock           = 0xbad; // -> sync on first key
+
+static HCURSOR        amiga_last_cursor        = NULL;
+static HCURSOR        amiga_null_cursor        = NULL;
+
+static BOOL           amiga_broken_cursor      = FALSE;
+static BOOL           amiga_broken_blitter     = FALSE;
+
+static struct Screen* amiga_pubscreen          = NULL;
+static ULONG          amiga_bpp                = 8;
+static struct Screen* amiga_screen             = NULL;
+static UBYTE*         amiga_backup             = NULL;
+static struct Window* amiga_window             = NULL;
+static struct Region* amiga_old_region         = NULL;
 static ULONG          amiga_cursor_colors[ 3 * 3 ];
 static LONG           amiga_pens[ 256 ];
+static APTR           amiga_tmp_buffer         = NULL;
+static ULONG          amiga_tmp_buffer_length  = 0;
+static struct BitMap* amiga_tmp_bitmap         = NULL;
+static BOOL           amiga_clipping           = FALSE;
+
+#ifdef __amigaos4__
+struct DrawInfo      *amiga_DrInfo             = NULL;
+struct Image         *amiga_IconifyImage       = NULL;
+struct Gadget        *amiga_IconifyGadget      = NULL;
+#endif
 
 struct Glyph
 {
@@ -91,10 +151,26 @@ struct Glyph
 struct Cursor
 {
     uint8*        Planes;
-    struct BitMap Bitmap;
+    struct BitMap BitMap;
     Object*       Pointer;
 };
 
+void __chkabort(void) {}
+
+void
+amiga_req(char* prefix, char* txt)
+{
+  struct EasyStruct es =  {
+    sizeof (struct EasyStruct),
+    0,
+    (STRPTR) "RDesktop",
+    (STRPTR) "%s: %s",
+    "OK"
+  };
+  ULONG args[] = { (ULONG) prefix, (ULONG) txt };
+    
+  EasyRequestArgs( amiga_window, &es, NULL, args );
+}
 
 
 static void
@@ -108,6 +184,54 @@ amiga_remap_pens( UBYTE* from, UBYTE* to, size_t length )
     ++from;
     ++to;
   }
+}
+
+
+static APTR
+amiga_get_tmp_buffer( ULONG length )
+{
+  if( length > amiga_tmp_buffer_length )
+  {
+    FreeVec( amiga_tmp_buffer );
+    amiga_tmp_buffer = AllocVec( length, MEMF_ANY );
+
+    if( amiga_tmp_buffer == NULL )
+    {
+      error( "amiga_get_tmp_buffer: Unable to allocate %d bytes.\n", length );
+      amiga_tmp_buffer_length = 0;
+    }
+    else
+    {
+      amiga_tmp_buffer_length = length;
+    }
+  }
+
+  return amiga_tmp_buffer;
+}
+
+
+static struct BitMap*
+amiga_get_tmp_bitmap( int width, int height )
+{
+  if( amiga_tmp_bitmap == NULL ||
+      GetBitMapAttr( amiga_tmp_bitmap, BMA_WIDTH ) < width ||
+      GetBitMapAttr( amiga_tmp_bitmap, BMA_HEIGHT ) < height )
+  {
+    WaitBlit();
+    FreeBitMap( amiga_tmp_bitmap );
+
+    amiga_tmp_bitmap = AllocBitMap( width, height, amiga_bpp,
+				    BMF_MINPLANES,
+				    amiga_window->RPort->BitMap );
+
+    if( amiga_tmp_bitmap == NULL )
+    {
+      error( "amiga_get_tmp_bitmap: Unable to allocate a %dx%d bitmap.\n",
+	     width, height );
+    }
+  }
+
+  return amiga_tmp_bitmap;
 }
 
 
@@ -130,13 +254,14 @@ RemappedWriteChunkyPixels(struct RastPort *rp,LONG xstart,LONG ystart,
   {
     modulo = (width + 15) & ~15;
 
-    temparray = AllocVec(modulo * height,MEMF_ANY);
+    temparray = amiga_get_tmp_buffer( modulo * height );
 
     if( temparray != NULL )
     {
       InitRastPort(&temprp);
 
-      temprp.BitMap = AllocBitMap( width, 1, 8, BMF_MINPLANES, rp->BitMap );
+      temprp.BitMap = AllocBitMap( width, 1, amiga_bpp,
+				   BMF_MINPLANES, rp->BitMap );
 
       if( temprp.BitMap != NULL)
       {
@@ -155,8 +280,6 @@ RemappedWriteChunkyPixels(struct RastPort *rp,LONG xstart,LONG ystart,
 	WaitBlit();
 	FreeBitMap(temprp.BitMap);
       }
-
-      FreeVec(temparray);
     }
   }
 
@@ -183,13 +306,14 @@ SafeWriteChunkyPixels(struct RastPort *rp,LONG xstart,LONG ystart,
   {
     modulo = (width + 15) & ~15;
 
-    temparray = AllocVec(modulo * height,MEMF_ANY);
+    temparray = amiga_get_tmp_buffer( modulo * height );
 
     if( temparray != NULL )
     {
       InitRastPort(&temprp);
 
-      temprp.BitMap = AllocBitMap( width, 1, 8, BMF_MINPLANES, rp->BitMap );
+      temprp.BitMap = AllocBitMap( width, 1, amiga_bpp,
+				   BMF_MINPLANES, rp->BitMap );
 
       if( temprp.BitMap != NULL)
       {
@@ -208,8 +332,6 @@ SafeWriteChunkyPixels(struct RastPort *rp,LONG xstart,LONG ystart,
 	WaitBlit();
 	FreeBitMap(temprp.BitMap);
       }
-
-      FreeVec(temparray);
     }
   }
 
@@ -250,7 +372,6 @@ amiga_obtain_pen( ULONG color )
       return -1;
   }
 
-//  printf( "obtainpen %x %x %x\n", r, g, b );
   return ObtainBestPen( amiga_window->WScreen->ViewPort.ColorMap,
 			r, g, b,
 			OBP_Precision, PRECISION_EXACT,
@@ -263,7 +384,6 @@ amiga_obtain_pen( ULONG color )
 static void
 amiga_release_pen( LONG pen )
 {
-//  printf( "releasepen %x\n", pen );
   if( g_server_bpp != 8 )
   {
     ReleasePen( amiga_window->WScreen->ViewPort.ColorMap, pen );
@@ -271,16 +391,248 @@ amiga_release_pen( LONG pen )
 }
 
 
-static void
-amiga_write_pixels( struct RastPort* rp, int x, int y, int width, int height, uint8* data, int data_width )
+
+VOID
+SoftClipBlit( struct RastPort *srcRP, LONG xSrc, LONG ySrc,
+	      struct RastPort *destRP, LONG xDest, LONG yDest,
+	      LONG xSize, LONG ySize, ULONG minterm )
 {
-  if( g_server_bpp == 8 )
+  int x, y;
+
+  ULONG bc = minterm & 0x80 ? 0xffffffff : 0;
+  ULONG bC = minterm & 0x40 ? 0xffffffff : 0;
+  ULONG Bc = minterm & 0x20 ? 0xffffffff : 0;
+  ULONG BC = minterm & 0x10 ? 0xffffffff : 0;
+  
+  ULONG* src;
+  ULONG* dst;
+
+  src = amiga_get_tmp_buffer( sizeof( ULONG ) * xSize * ySize * 2 );
+
+  if( src == NULL )
   {
-    RemappedWriteChunkyPixels( rp, x, y, x + width - 1, y + height - 1, data, data_width );
+    return;
+  }
+
+  dst = src + xSize * ySize;
+  
+  ReadPixelArray( src, 0, 0, sizeof( ULONG ) * xSize,
+		  srcRP, xSrc, ySrc, xSize, ySize, RECTFMT_ARGB );
+
+  ReadPixelArray( dst, 0, 0, sizeof( ULONG ) * xSize,
+		  destRP, xDest, yDest, xSize, ySize, RECTFMT_ARGB );
+
+  for( x = 0; x < xSize * ySize; ++x )
+  {
+    ULONG b = src[ x ];
+    ULONG c = dst[ x ];
+      
+    ULONG d = ( ( bc & ( b & c ) ) |
+		( bC & ( b & ~c ) ) |
+		( Bc & ( ~b & c ) ) |
+		( BC & ( ~b & ~c ) ) );
+
+    dst[ x ] = d;
+  }
+
+  WritePixelArray( dst, 0, 0, sizeof( ULONG ) * xSize,
+		   destRP, xDest, yDest, xSize, ySize, RECTFMT_ARGB );
+}
+
+
+VOID
+SoftBltBitMapRastPort( struct BitMap *srcBitMap, LONG xSrc, LONG ySrc,
+		       struct RastPort *destRP, LONG xDest, LONG yDest,
+		       LONG xSize, LONG ySize,
+		       ULONG minterm )
+{
+  struct RastPort rp;
+
+  InitRastPort( &rp );
+  rp.BitMap = srcBitMap;
+
+  SoftClipBlit( &rp, xSrc, ySrc, destRP, xDest, yDest, xSize, ySize, minterm );
+}
+
+
+VOID
+WorkingClipBlit( struct RastPort *srcRP, LONG xSrc, LONG ySrc,
+		 struct RastPort *destRP, LONG xDest, LONG yDest,
+		 LONG xSize, LONG ySize,
+		 ULONG minterm )
+{
+  // Neither Picasso96 nor CyberGraphX handle minterm 0x00 and 0xff
+  // correctly, so use RectFill() for those instead. :-(
+
+  if( minterm == 0 )
+  {
+    LONG pen = amiga_obtain_pen( 0x00000000 );
+  
+    SetABPenDrMd( amiga_window->RPort, pen, 0, JAM1 );
+    RectFill( amiga_window->RPort,
+	      xDest, yDest,
+	      xDest + xSize - 1, yDest + ySize - 1 );
+
+    amiga_release_pen( pen );
+  }
+  else if( minterm == 0xf0 )
+  {
+    LONG pen = amiga_obtain_pen( 0xffffffff );
+  
+    SetABPenDrMd( amiga_window->RPort, pen, 0, JAM1 );
+    RectFill( amiga_window->RPort,
+	      xDest, yDest,
+	      xDest + xSize - 1, yDest + ySize - 1 );
+
+    amiga_release_pen( pen );
+  }
+  else if( amiga_broken_blitter && minterm != 0xc0 )
+  {
+    // MinTerms do not work with CyberGraphX
+
+    SoftClipBlit( srcRP, xSrc, ySrc,
+		  destRP, xDest, yDest,
+		  xSize, ySize,
+		  minterm );
   }
   else
   {
-    ULONG* argb_data = xmalloc( width * height * 4 );
+    ClipBlit( srcRP, xSrc, ySrc,
+	      destRP, xDest, yDest,
+	      xSize, ySize,
+	      minterm );
+  }
+}
+
+
+VOID
+WorkingBltBitMapRastPort( struct BitMap *srcBitMap, LONG xSrc, LONG ySrc,
+			  struct RastPort *destRP, LONG xDest, LONG yDest,
+			  LONG xSize, LONG ySize,
+			  ULONG minterm )
+{
+  // Neither Picasso96 nor CyberGraphX handle minterm 0x00 and 0xff
+  // correctly, so use RectFill() for those instead. :-(
+  
+  if( minterm == 0 )
+  {
+
+    LONG pen = amiga_obtain_pen( 0x00000000 );
+  
+    SetABPenDrMd( amiga_window->RPort, pen, 0, JAM1 );
+    RectFill( amiga_window->RPort,
+	      xDest, yDest,
+	      xDest + xSize - 1, yDest + ySize - 1 );
+
+    amiga_release_pen( pen );
+  }
+  else if( minterm == 0xf0 )
+  {
+    LONG pen = amiga_obtain_pen( 0xffffffff );
+  
+    SetABPenDrMd( amiga_window->RPort, pen, 0, JAM1 );
+    RectFill( amiga_window->RPort,
+	      xDest, yDest,
+	      xDest + xSize - 1, yDest + ySize - 1 );
+
+    amiga_release_pen( pen );
+  }
+  else if( amiga_broken_blitter && minterm != 0xc0 )
+  {
+    // MinTerms do not work with CyberGraphX
+ 
+    SoftBltBitMapRastPort( srcBitMap, xSrc, ySrc,
+			   destRP, xDest, yDest,
+			   xSize, ySize,
+			   minterm );
+  }
+  else
+  {
+    BltBitMapRastPort( srcBitMap, xSrc, ySrc,
+		       destRP, xDest, yDest,
+		       xSize, ySize,
+		       minterm );
+  }
+}
+
+
+VOID
+amiga_blt_rastport( struct RastPort *srcRP, LONG xSrc, LONG ySrc,
+		    struct RastPort *destRP, LONG xDest, LONG yDest,
+		    LONG xSize, LONG ySize,
+		    ULONG minterm )
+{
+  // This function works like ClipBlit, with the exception that
+  // the installed clip region does not affect the source rastport.
+  //
+  // If you have a better idea, mail me!
+
+  
+  // Use BltBitMapRastPort when possible
+    
+  if( g_fullscreen )
+  {
+    WorkingBltBitMapRastPort( srcRP->BitMap, xSrc, ySrc,
+			      destRP, xDest, yDest,
+			      xSize, ySize,
+			      minterm );
+  }
+  else
+  {
+    if( ! amiga_clipping )
+    {
+      WorkingClipBlit( srcRP, xSrc, ySrc,
+		       destRP, xDest, yDest,
+		       xSize, ySize,
+		       minterm );
+    }
+    else
+    {
+      struct RastPort temprp;
+    
+      InitRastPort( &temprp );
+
+      temprp.BitMap = amiga_get_tmp_bitmap( xSize, ySize );
+
+      if( temprp.BitMap != NULL )
+      {
+	struct Region*  region;
+	  
+	region = InstallClipRegion( amiga_window->WLayer, NULL );
+
+	ClipBlit( srcRP, xSrc, ySrc,
+		  &temprp, 0, 0, xSize, ySize, 0xc0 );
+
+	InstallClipRegion( amiga_window->WLayer, region );
+    
+	WorkingBltBitMapRastPort( temprp.BitMap, 0, 0,
+				  destRP, xDest, yDest,
+				  xSize, ySize,
+				  minterm );
+      }
+    }
+  }
+}
+
+
+
+
+
+
+
+static void
+amiga_write_pixels( struct RastPort* rp,
+		    int x, int y, int width, int height,
+		    uint8* data, int data_width )
+{
+  if( g_server_bpp == 8 )
+  {
+    RemappedWriteChunkyPixels( rp, x, y, x + width - 1, y + height - 1,
+			       data, data_width );
+  }
+  else
+  {
+    ULONG* argb_data = amiga_get_tmp_buffer( width * height * 4 );
     int xx, yy;
     int i = 0;
     
@@ -297,7 +649,9 @@ amiga_write_pixels( struct RastPort* rp, int x, int y, int width, int height, ui
 	  {
 	    UWORD color = ( src[ xx + 1 ] << 8 ) | src[ xx + 0 ];
 
-	    argb_data[ i++ ] = ( ( color & 0x7c00 ) << 9 ) | ( ( color & 0x03e0 ) << 6 ) | ( ( color & 0x001f ) << 3 );
+	    argb_data[ i++ ] = ( ( ( color & 0x7c00 ) << 9 ) |
+				 ( ( color & 0x03e0 ) << 6 ) |
+				 ( ( color & 0x001f ) << 3 ) );
 	  }
 
 	  src += data_width * 2;
@@ -316,7 +670,9 @@ amiga_write_pixels( struct RastPort* rp, int x, int y, int width, int height, ui
 	  {
 	    UWORD color = ( src[ xx + 1 ] << 8 ) | src[ xx + 0 ];
 
-	    argb_data[ i++ ] = ( ( color & 0xf800 ) << 8 ) | ( ( color & 0x07e0 ) << 5 ) | ( ( color & 0x001f ) << 3 );
+	    argb_data[ i++ ] = ( ( ( color & 0xf800 ) << 8 ) |
+				 ( ( color & 0x07e0 ) << 5 ) |
+				 ( ( color & 0x001f ) << 3 ) );
 	  }
 
 	  src += data_width * 2;
@@ -333,13 +689,9 @@ amiga_write_pixels( struct RastPort* rp, int x, int y, int width, int height, ui
 	{
 	  for( xx = 0; xx < width * 3; xx += 3 )
 	  {
-	    argb_data[ i++ ] = ( src[ xx + 2] << 16 ) | ( src[ xx + 1 ] << 8 ) | src[ xx + 0 ];
-
-/* 	    if( xx == 0 && yy == 0 ) { */
-/* 	      printf( "ARGB color: %08x\n", argb_data[i-1]); */
-/* 	      printf( "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", */
-/* 		      data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15] ); */
-/* 	    } */
+	    argb_data[ i++ ] = ( ( src[ xx + 2] << 16 ) |
+				 ( src[ xx + 1 ] << 8 ) |
+				 src[ xx + 0 ] );
 	  }
 
 	  src += data_width * 3;
@@ -354,8 +706,6 @@ amiga_write_pixels( struct RastPort* rp, int x, int y, int width, int height, ui
     }
 
     WritePixelArray( argb_data, 0, 0, width * 4, rp, x, y, width, height, RECTFMT_ARGB );
-    
-    xfree( argb_data );
   }
 }
 
@@ -371,7 +721,8 @@ amiga_read_video_memory( void* buffer, int xmod,
 
     InitRastPort(&temprp);
 
-    temprp.BitMap = AllocBitMap( cx, 1, 8, BMF_MINPLANES, amiga_window->RPort->BitMap );
+    temprp.BitMap = AllocBitMap( cx, 1, amiga_bpp,
+				 BMF_MINPLANES, amiga_window->RPort->BitMap );
 
     if( temprp.BitMap != NULL)
     {
@@ -473,7 +824,8 @@ amiga_restore_window( void )
 			      amiga_window->BorderTop,
 			      g_width, g_height,
 			      bytesperpixel != 1 );
-    
+
+    WaitBlit();
     xfree( amiga_backup );
     amiga_backup = NULL;
   }
@@ -481,9 +833,54 @@ amiga_restore_window( void )
 
 
 static int
-amiga_translate_key( int code )
+amiga_translate_key( int code, ULONG qualifier, BOOL* numlock )
 {
-  // Good URL: http://panda.cs.ndsu.nodak.edu/~achapwes/PICmicro/keyboard/scancodes1.html
+  // Good URL:
+  // http://panda.cs.ndsu.nodak.edu/~achapwes/PICmicro/keyboard/scancodes1.html
+
+  // OS4 handles NumLock internally, so we have to undo it.
+  if (amiga_is_os4 && (qualifier & IEQUALIFIER_NUMERICPAD)) {
+    int new_code = code;
+    
+    switch (code) {
+      case 0x70: new_code = 0x3d; break;     //  7    
+      case 0x4c: new_code = 0x3e; break;     //  8    
+      case 0x48: new_code = 0x3f; break;     //  9    
+      case 0x4f: new_code = 0x2d; break;     //  4    
+//    case nada: new_code = 0x2e; break;     //  5 (no code sent?)
+      case 0x4e: new_code = 0x2f; break;     //  6    
+      case 0x71: new_code = 0x1d; break;     //  1    
+      case 0x4d: new_code = 0x1e; break;     //  2    
+      case 0x49: new_code = 0x1f; break;     //  3    
+      case 0x47: new_code = 0x0f; break;     //  0
+      case 0x46: new_code = 0x3c; break;     //  ,
+    }
+
+    if (code != new_code) {
+      // The numeric keypad sent cursor keys -> Undo and clear numlock
+      code = new_code;
+      *numlock = FALSE;
+    }
+    else {
+      switch (code) {
+	case 0x3d:     //  7    
+	case 0x3e:     //  8    
+	case 0x3f:     //  9    
+	case 0x2d:     //  4    
+	case 0x2e:     //  5
+	case 0x2f:     //  6    
+	case 0x1d:     //  1    
+	case 0x1e:     //  2    
+	case 0x1f:     //  3    
+	case 0x0f:     //  0
+	case 0x3c:     //  ,
+	  // The numeric keypad sent numbers -> Set numlock
+	  *numlock = TRUE;
+	  break;
+      }
+    }
+  }
+
   
   switch( code )
   {
@@ -607,19 +1004,19 @@ amiga_translate_key( int code )
     case 0x46:    // del
       return 0x53 | 0x80;
 
-    case 0x47:    // MOS insert
+    case 0x47:    // MOS/OS4 insert
       return 0x52 | 0x80;
 
-    case 0x48:    // MOS page up
+    case 0x48:    // MOS/OS4 page up
       return 0x49 | 0x80;
 
-    case 0x49:    // MOS page down
+    case 0x49:    // MOS/OS4 page down
       return 0x51 | 0x80;
       
     case 0x4a:    // kp -
       return 0x4a;
 
-    case 0x4b:    // MOS f11
+    case 0x4b:    // MOS/OS4 f11
       return 0x57;
       
     case 0x4c:    // up arrow
@@ -653,16 +1050,26 @@ amiga_translate_key( int code )
       return 0x46;                    // Map to Scroll Lock key
 
     case 0x5c:    // kp /
-      return 0x35 | 0x80;;
+	return 0x35 | 0x80;
 
     case 0x5d:    // kp *
-      return 0x37;
+      if (qualifier & IEQUALIFIER_CONTROL) {
+	return 0x37 | 0x80;	      // Map to Print Screen
+      }
+      else {
+	return 0x37;
+      }
       
     case 0x5e:    // kp +
       return 0x4e;
 
     case 0x5f:    // help
-      return 0x5d | 0x80;             // Map to Windows App/Menu key
+      if (amiga_is_os4) {
+	return 0x46;		      // Map to Scroll Lock key
+      }
+      else {
+	return 0x5d | 0x80;           // Map to Windows App/Menu key
+      }
       
     case 0x60:    // lshift
       return 0x2a;
@@ -688,61 +1095,78 @@ amiga_translate_key( int code )
     case 0x67:    // ramiga
       return 0x5c | 0x80;             // Map to Windows right GUI key
 
-    case 0x68:    // unused
-    case 0x69:    // unused
-    case 0x6a:    // unused
-      return 0;
+    case 0x68:    // unused mousebutton
+    case 0x69:    // unused mousebutton
+    case 0x6a:    // unused mousebutton
+      break;
 
-    case 0x6b:    // MOS scroll lock
-      return 0x46;
+    case 0x6b:	  // OS4 Menu key/MOS scroll lock
+      if (amiga_is_os4) {
+	return 0x5d | 0x80;
+      }
+      else {
+	return 0x46;
+      }
+
+    case 0x6c:    // MOS print screen
+      if (!amiga_is_os4) {
+	return 0x37 | 0x80;
+      }
+      else {
+	break;
+      }
       
-//    case 0x6c:    // MOS print screen
-//      return 0x37 | 0x80;
+    case 0x6d:    // OS4 print screen/MOS num lock
+      if (amiga_is_os4) {
+	return 0x37 | 0x80;
+      }
+      else {
+	return 0x45;
+      }
 
-    case 0x6d:    // MOS numlock
-      return 0x45;
-
-//    case 0x6e:    // MOS pause
-//      return 0x46 | 0x80;
+    case 0x6e:    // MOS/OS4 pause
+      if (qualifier & IEQUALIFIER_CONTROL) {
+	return 0x46 | 0x80;	      // Map to Break
+      }
+      else {
+	break;
+      }
       
-    case 0x6f:    // MOS f12
+    case 0x6f:    // MOS/AOS4 f12
       return 0x58;
       
-    case 0x70:    // MOS home
+    case 0x70:    // MOS/OS4 home
       return 0x47 | 0x80;
 
-    case 0x71:    // MOS end
+    case 0x71:    // MOS/OS4 end
       return 0x4f | 0x80;
 
-    case 0x72:    // MOS CDTV stop
+    case 0x72:    // MOS/CDTV stop
       return  0x24 | 0x80;
       
-    case 0x73:    // MOS CDTV play
+    case 0x73:    // MOS/CDTV play
       return 0x22 | 0x80;
       
-    case 0x74:    // MOS CDTV prev
+    case 0x74:    // MOS/CDTV prev
       return 0x10 | 0x80;
       
-    case 0x75:    // MOS CDTV next
+    case 0x75:    // MOS/CDTV next
       return 0x19 | 0x80;
       
-    case 0x76:    // MOS CDTV rew
+    case 0x76:    // MOS/CDTV rew
       return 0x2e | 0x80;             // Map to volume down
       
-    case 0x77:    // MOS CDTV ff
+    case 0x77:    // MOS/CDTV ff
       return 0x30 | 0x80;             // Map to volume up
-      
-    default:
-      return 0;
+
+    case 0x79:    // OS4 num lock
+      return 0x45;
+
   }
+
+  return 0;
 }
 
-
-void 
-init_keycodes(int id)
-{
-//  printf( "Initializing keycodes for %d\n", id );
-}
 
 Bool
 ui_init(void)
@@ -802,7 +1226,7 @@ ui_init(void)
 				 ASLSM_TitleText,            (ULONG) g_title,
 				 ASLSM_MinWidth,             640,
 				 ASLSM_MinHeight,            480,
-				 ASLSM_MaxDepth,             32,
+				 ASLSM_MaxDepth,             24,
 				 ASLSM_InitialDisplayID,     amiga_screen_id,
 				 ASLSM_InitialDisplayWidth,  width,
 				 ASLSM_InitialDisplayHeight, height,
@@ -820,7 +1244,6 @@ ui_init(void)
 
       if( ! AslRequestTags( req, TAG_DONE ) )
       {
-	error( "ui_init: Requester canceled.\n" );
 	return False;
       }
   
@@ -907,7 +1330,7 @@ ui_init(void)
   //   amiga version of rdesktop).
   // * If window mode, amiga_bpp is taken from the public screen.
   //
-  // Now, set g_server_bpp to something appropriate if 0.
+  // Now, set g_server_bpp to something appropriate.
   
   switch( amiga_bpp )
   {
@@ -940,17 +1363,52 @@ ui_init(void)
       return False;
   }
 
-//  printf("ui_init: g_server_bpp = %d, amiga_bpp = %d\n", g_server_bpp, amiga_bpp );
+  // Check for working minterm handling
+
+  if( amiga_bpp > 8 )
+  {
+    struct Library* working = OpenLibrary( "Picasso96API.library", 0 );
+
+    if( working == NULL )
+    {
+      amiga_broken_blitter = TRUE;
+    }
+    else
+    {
+      CloseLibrary( working );
+    }
+  }
+
+  // Check for broken cursor handling
+
+  if (OpenResource("amithlon.resource") ||
+      OpenResource("umilator.resource")) {
+    amiga_is_amithlon = TRUE;
+  }
+
+  if (SysBase->LibNode.lib_Version >= 50) {
+    if (FindResident("MorphOS")) {
+      amiga_is_morphos = TRUE;
+    }
+    else {
+      amiga_is_os4 = TRUE;
+    }
+  }
+
+  if (amiga_is_amithlon) {
+    amiga_broken_cursor = TRUE;
+  }
   
   g_width = g_width & ~3;
-//  g_width = ( g_width + 3 ) & ~3;
 
   /* create invisible 1x1 cursor to be used as null cursor */
   amiga_null_cursor = ui_create_cursor( 0, 0, 16, 1,
 					null_pointer_mask, null_pointer_data );
 
-  // Try to enable clipboard handling (ignore failuers)
-//  cliprdr_init();
+  // Try to enable clipboard handling (just ignore failures)
+  if (amiga_clip_init()) {
+    cliprdr_init();
+  }
 
   amiga_wb_port = CreateMsgPort();
 
@@ -969,6 +1427,8 @@ ui_deinit(void)
 {
   struct Message* msg;
 
+  amiga_clip_deinit();
+
   if( amiga_wb_port != NULL )
   {
     while( ( msg = GetMsg( amiga_wb_port ) ) != NULL )
@@ -984,24 +1444,15 @@ ui_deinit(void)
   
   ui_destroy_cursor( amiga_null_cursor );
   amiga_null_cursor = 0;
-}
 
-#define __MORPHOS__
-#define WA_ExtraGadget_Iconify (WA_Dummy + 153)
-#define ETI_Dummy               (0xFFD0)
-#define ETI_Iconify             (ETI_Dummy)
-#define HideWindow(___win) \
-        LP1NR(0x34e, HideWindow, struct Window *, ___win, a0,\
-        , INTUITION_BASE_NAME)
-#define ShowWindow(___win) \
-        LP1NR(0x348, ShowWindow, struct Window *, ___win, a0,\
-        , INTUITION_BASE_NAME)
+  FreeVec( amiga_tmp_buffer );
+}
 
 
 Bool
 ui_create_window(void)
 {
-  ULONG                       common_window_tags[] =
+  ULONG common_window_tags[] =
     {
       WA_ReportMouse,    g_sendmotion ? TRUE : FALSE,
       WA_Activate,       TRUE,
@@ -1011,21 +1462,19 @@ ui_create_window(void)
 #ifdef __MORPHOS__
       WA_ExtraGadget_Iconify, amiga_icon != NULL,
 #endif
-      WA_IDCMP,          IDCMP_CLOSEWINDOW |
-      IDCMP_GADGETUP |
-      IDCMP_ACTIVEWINDOW |
-      IDCMP_INACTIVEWINDOW |
-      IDCMP_NEWSIZE |
-      IDCMP_SIZEVERIFY |
-      IDCMP_RAWKEY |
-      IDCMP_MOUSEBUTTONS |
-      (g_sendmotion ? IDCMP_MOUSEMOVE : 0),
+      WA_IDCMP,          (IDCMP_CLOSEWINDOW |
+			  IDCMP_GADGETUP |
+			  IDCMP_ACTIVEWINDOW |
+			  IDCMP_INACTIVEWINDOW |
+			  IDCMP_NEWSIZE |
+			  IDCMP_SIZEVERIFY |
+			  IDCMP_RAWKEY |
+			  IDCMP_MOUSEBUTTONS |
+			  (g_sendmotion ? IDCMP_MOUSEMOVE : 0)),
       TAG_DONE
     };
   
 
-//  printf("ui_openwin: g_server_bpp = %d, amiga_bpp = %d\n", g_server_bpp, amiga_bpp );
-  
   if( g_fullscreen )
   {
     amiga_screen = OpenScreenTags( NULL,
@@ -1059,8 +1508,7 @@ ui_create_window(void)
                                    WA_Borderless,     TRUE,
                                    WA_NoCareRefresh,  TRUE,
                                    WA_SimpleRefresh,  TRUE,
-                                   TAG_MORE,          (ULONG) common_window_tags,
-                                   TAG_DONE  /* Is TAG_MORE jsr or jmp? */ );
+                                   TAG_MORE,          (ULONG) common_window_tags );
   }
   else
   {
@@ -1085,8 +1533,6 @@ ui_create_window(void)
       zoom[ 2 ] = amiga_pubscreen->Width;
     }
 
-//    printf( "zoom: %d %d %d %d\n", zoom[0], zoom[1], zoom[2], zoom[3] );
-    
     amiga_window = OpenWindowTags( NULL,
                                    WA_Title,          (ULONG) g_title,
                                    WA_DragBar,        TRUE,
@@ -1100,12 +1546,68 @@ ui_create_window(void)
                                    WA_PubScreen,      (ULONG) amiga_pubscreen,
                                    WA_Zoom,           (ULONG) zoom,
                                    WA_SmartRefresh,   TRUE,
-                                   TAG_MORE,          (ULONG) common_window_tags,
-                                   TAG_DONE  /* Is TAG_MORE jsr or jmp? */ );
+                                   TAG_MORE,          (ULONG) common_window_tags );
   
     // We don't need it anymore
     UnlockPubScreen( NULL, amiga_pubscreen );
     amiga_pubscreen = 0;
+
+#ifdef __amigaos4__
+    if (amiga_window && amiga_icon)
+    {
+       uint32 size = (amiga_window->WScreen->Flags & SCREENHIRES ? SYSISIZE_MEDRES : SYSISIZE_LOWRES);
+       uint32 height = amiga_window->WScreen->Font->ta_YSize + amiga_window->WScreen->WBorTop + 1;
+       struct Image *idepth, *izoom;
+
+       amiga_DrInfo = GetScreenDrawInfo(amiga_window->WScreen);
+
+       idepth = (struct Image *)NewObject( NULL, "sysiclass",
+                                           SYSIA_Size, size,
+                                           SYSIA_DrawInfo, amiga_DrInfo,
+                                           SYSIA_Which, DEPTHIMAGE,
+                                           IA_Height, height,
+                                           TAG_DONE );
+       izoom = (struct Image *)NewObject( NULL, "sysiclass",
+                                          SYSIA_Size, size,
+                                          SYSIA_DrawInfo, amiga_DrInfo,
+                                          SYSIA_Which, ZOOMIMAGE,
+                                          IA_Height, height,
+                                          TAG_DONE );
+
+       amiga_IconifyImage = (struct Image *)NewObject( NULL, "sysiclass",
+                                                       SYSIA_Size, size,
+                                                       SYSIA_DrawInfo, amiga_DrInfo,
+                                                       SYSIA_Which, ICONIFYIMAGE,
+                                                       IA_Height, height,
+                                                       TAG_DONE );
+       if (amiga_IconifyImage && idepth && izoom)
+       {
+          int32 relright;
+          relright  = - amiga_IconifyImage->Width + 2;
+          relright -= idepth->Width - 1;
+          relright -= izoom->Width - 1;
+
+          amiga_IconifyGadget = (struct Gadget *)NewObject( NULL, "buttongclass",
+                                                            GA_Image, amiga_IconifyImage,
+                                                            GA_TopBorder, TRUE,
+                                                            GA_Titlebar, TRUE,
+                                                            GA_RelRight, relright,
+                                                            GA_Top, 0,
+                                                            GA_ID, ETI_Iconify,
+                                                            GA_RelVerify, TRUE,
+                                                            TAG_DONE );
+       }
+
+       if (idepth) DisposeObject((Object *)idepth);
+       if (izoom)  DisposeObject((Object *)izoom);
+
+       if (amiga_IconifyGadget)
+       {
+          AddGList( amiga_window, amiga_IconifyGadget, 0, 1, NULL);
+          RefreshGList( amiga_IconifyGadget, amiga_window, NULL, 1);
+       }
+    }
+#endif
   }
 
   if( amiga_window == NULL )
@@ -1123,21 +1625,45 @@ ui_create_window(void)
 void
 ui_destroy_window()
 {
+  ui_reset_clip();
+  
   if( amiga_app_icon != NULL )
   {
     RemoveAppIcon( amiga_app_icon );
     amiga_app_icon = NULL;
   }
   
+#ifdef __amigaos4__
+   if (amiga_DrInfo)
+   {
+      FreeScreenDrawInfo(amiga_window->WScreen, amiga_DrInfo);
+      amiga_DrInfo = NULL;
+   }
+
+   if (amiga_IconifyGadget)
+   {
+      RemoveGadget(amiga_window, amiga_IconifyGadget);
+      DisposeObject((Object *)amiga_IconifyGadget);
+      amiga_IconifyGadget = NULL;
+   }
+
+   if (amiga_IconifyImage)
+   {
+       DisposeObject((Object *)amiga_IconifyImage);
+       amiga_IconifyImage = NULL;
+   }
+#endif
+
   if( amiga_backup != NULL )
   {
+    WaitBlit();
     xfree( amiga_backup );
     amiga_backup = NULL;
   }
 
   if( amiga_window != NULL )
   {
-    int i;
+    unsigned int i;
 
     for( i = 0; i < sizeof( amiga_pens ) / sizeof( amiga_pens[ 0 ] ); ++i )
     {
@@ -1170,6 +1696,9 @@ ui_destroy_window()
     CloseScreen( amiga_screen );
     amiga_screen = NULL;
   }
+
+  WaitBlit();
+  FreeBitMap( amiga_tmp_bitmap );
 }
 
 
@@ -1180,12 +1709,18 @@ ui_select(int rdp_socket)
   fd_set rfds, wfds;
   struct timeval tv;
   Bool s_timeout = False;
-  BOOL   quit = FALSE;
+  static BOOL quit = FALSE;
 
-  while( !quit )
+  while(TRUE)
   {
     int   res;
     ULONG mask;
+
+    if (quit) {
+      if (amiga_clip_shutdown()) {
+	break;
+      }
+    }
 
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
@@ -1200,15 +1735,33 @@ ui_select(int rdp_socket)
 
     n++;
 
-    mask = 1UL << amiga_wb_port->mp_SigBit;
-    mask |= amiga_window != NULL ? ( 1UL << amiga_window->UserPort->mp_SigBit ) : 0;
-#ifdef WITH_RDPSND
-    mask |= amiga_audio_signal != -1 ? ( 1UL << amiga_audio_signal ) : 0;
+    mask = (1UL << amiga_wb_port->mp_SigBit) | amiga_clip_signals;
+
+#if !defined(__ixemul__)
+      mask |= SIGBREAKF_CTRL_C;
 #endif
 
-//    printf( "Waiting %08x...", mask );
+    if( amiga_window != NULL )
+    {
+      mask |= ( 1UL << amiga_window->UserPort->mp_SigBit );
+    }
+    
+#ifdef WITH_RDPSND
+    if( amiga_audio_signal != -1 )
+    {
+      mask |= ( 1UL << amiga_audio_signal );
+    }
+#endif
+
+#if defined(__amigaos4__)
+    res  = WaitSelect(n, &rfds, &wfds, NULL, &tv, &mask );
+#elif defined(__libnix__)
+    res  = lx_select(n, &rfds, &wfds, NULL, &tv, &mask );
+#elif defined(__ixemul__)
     res  = ix_select(n, &rfds, &wfds, NULL, &tv, &mask );
-//    printf( "%d: %08x\n", res, mask );
+#else
+# error "Don't know how to wait for signals!"
+#endif
 
     if( res == -1 && mask == 0 )
     {
@@ -1216,6 +1769,17 @@ ui_select(int rdp_socket)
       return False;
     }
 
+#if !defined(__ixemul__)
+    if (mask & SIGBREAKF_CTRL_C) {
+      SetSignal(0,SIGBREAKF_CTRL_C);
+      quit = TRUE;
+    }
+#endif
+
+    if (mask & (amiga_clip_signals)) {
+      amiga_clip_handle_signals();
+    }
+    
       if( mask & ( 1UL << amiga_wb_port->mp_SigBit ) )
       {
 	struct AppMessage* msg;
@@ -1229,8 +1793,12 @@ ui_select(int rdp_socket)
 	    {
 	      RemoveAppIcon( amiga_app_icon );
 	      amiga_app_icon = NULL;
-	      
+#if defined(__MORPHOS__)
 	      ShowWindow( amiga_window );
+#elif defined(__amigaos4__)
+	      ShowWindow( amiga_window, WINDOW_FRONTMOST );
+	      ActivateWindow( amiga_window );
+#endif
 	    }
 	  }
 
@@ -1245,11 +1813,16 @@ ui_select(int rdp_socket)
 	wave_out_play();
       }
 #endif
-      
+ 
       if( amiga_window != NULL &&
 	  ( mask & ( 1UL << amiga_window->UserPort->mp_SigBit ) ) )
       {
 	struct IntuiMessage* msg;
+	struct InputEvent ie;
+	char   q_buffer[8];
+
+	ie.ie_Class = IECLASS_RAWKEY;
+	ie.ie_SubClass = 0;
 
 	while( ( msg = (struct IntuiMessage*) 
 		 GetMsg( amiga_window->UserPort ) ) != NULL )
@@ -1260,7 +1833,6 @@ ui_select(int rdp_socket)
 
 	  amiga_last_qualifier = msg->Qualifier;
 
-//	  printf( "Class: %d\n", msg->Class );
 	  switch( msg->Class )
 	  {
 	    case IDCMP_CLOSEWINDOW:
@@ -1320,7 +1892,7 @@ ui_select(int rdp_socket)
 	    {
 	      struct Gadget* g = (struct Gadget*) msg->IAddress;
 
-#ifdef __MORPHOS__
+#if defined(__MORPHOS__) || defined(__amigaos4__)
 	      if( g->GadgetID == ETI_Iconify &&
 		  amiga_app_icon == NULL )
 	      {
@@ -1341,9 +1913,67 @@ ui_select(int rdp_socket)
             
 	    case IDCMP_RAWKEY:
 	    {
-	      int scancode;
-	      int flag;
+	      int  scancode;
+	      int  flag;
+	      BOOL numlock = amiga_numlock;
+	      BOOL capslock;
 
+#if defined(HAVE_NEWMOUSE_H) || defined(HAVE_DEVICES_NEWMOUSE_H)
+	      int button = 0;
+
+	      switch (msg->Code & ~0x80) {
+#if defined(HAVE_DEVICES_RAWKEYCODES_H)
+		case RAWKEY_NM_WHEEL_UP:
+#elif defined(HAVE_NEWMOUSE_H)
+		case NM_WHEEL_UP:
+#endif
+		  button = MOUSE_FLAG_BUTTON4 | MOUSE_FLAG_DOWN;
+		  break;
+
+#if defined(HAVE_DEVICES_RAWKEYCODES_H)
+		case RAWKEY_NM_WHEEL_DOWN:
+#elif defined(HAVE_NEWMOUSE_H)
+		case NM_WHEEL_DOWN:
+#endif
+		  button = MOUSE_FLAG_BUTTON5 | MOUSE_FLAG_DOWN;
+		  break;
+	      }
+
+	      if (button != 0) {
+		rdp_send_input( ev_time, RDP_INPUT_MOUSE,
+				button,
+                                msg->MouseX - amiga_window->BorderLeft,
+                                msg->MouseY - amiga_window->BorderTop );
+		break;
+	      }
+#endif
+
+	      printf("code %d %x, qualifier %x\n", msg->Code, msg->Code, msg->Qualifier);
+
+
+	      // RAmiga-Q quits.
+	      ie.ie_Code = msg->Code;
+	      ie.ie_Qualifier = msg->Qualifier;
+	      /* recover dead key codes & qualifiers */
+	      ie.ie_EventAddress = (APTR*) *((ULONG*) msg->IAddress);
+
+	      q_buffer[0] = 0;
+	      if( MapRawKey(&ie, q_buffer, sizeof (q_buffer), NULL) == 1 &&
+		  tolower(q_buffer[0]) == 'q' &&
+		  (msg->Qualifier & (IEQUALIFIER_LSHIFT |
+				     IEQUALIFIER_RSHIFT |
+				     IEQUALIFIER_CAPSLOCK |
+				     IEQUALIFIER_CONTROL |
+				     IEQUALIFIER_LALT |
+				     IEQUALIFIER_RALT |
+				     IEQUALIFIER_LCOMMAND |
+				     IEQUALIFIER_RCOMMAND |
+				     IEQUALIFIER_NUMERICPAD))
+		  == IEQUALIFIER_RCOMMAND) {
+		quit = TRUE;
+		break;
+	      }
+	      
               if( msg->Code & 0x80 )
               {
                 flag = KBD_FLAG_UP;
@@ -1353,23 +1983,41 @@ ui_select(int rdp_socket)
                 flag = KBD_FLAG_DOWN;
               }
 
-	      scancode = amiga_translate_key( msg->Code & ~0x80 );
+	      scancode = amiga_translate_key( msg->Code & ~0x80,
+					      msg->Qualifier,
+					      &numlock );
 
-//	      printf("code %02x -> %02x\n", msg->Code, scancode );
-	      
               if( scancode == 0 )
                 break;
-                
-              if( scancode == 0x3a )
-              {
-                // Handle CAPS LOCK
-                
-		rdp_send_input( ev_time, RDP_INPUT_SCANCODE, 0,
-				0x3a, 0);
 
-                flag = KBD_FLAG_UP;
-              }
+	      capslock = (msg->Qualifier & IEQUALIFIER_CAPSLOCK) != 0;
 
+	      // Sync NumLock/CapsLock
+	      if (numlock != amiga_numlock ||
+		  capslock != amiga_capslock) {
+		amiga_numlock = numlock;
+		amiga_capslock = capslock;
+
+		rdp_send_input(0, RDP_INPUT_SYNCHRONIZE, 0,
+			       ui_get_numlock_state(read_keyboard_state()), 0);
+	      }
+
+	      // Handle CAPS LOCK
+              if (scancode == 0x3a) {
+                // ... by not sending it
+		break;
+	      }
+
+	      // Handle NUM LOCK
+	      if (scancode == 0x45 && (flag & KBD_FLAG_UP)) {
+		amiga_numlock = !amiga_numlock;
+	      }
+
+	      // Handle SCROLL LOCK
+	      if (scancode == 0x46 && (flag & KBD_FLAG_UP)) {
+		amiga_scrolllock = !amiga_scrolllock;
+	      }
+	      	      
               if( scancode & 0x80 )
               {
                 flag     |= KBD_FLAG_EXT;
@@ -1423,7 +2071,6 @@ ui_select(int rdp_socket)
 				button,
                                 msg->MouseX - amiga_window->BorderLeft,
                                 msg->MouseY - amiga_window->BorderTop );
-              
               }
 
 	      break;
@@ -1439,7 +2086,7 @@ ui_select(int rdp_socket)
             }
 
 	    default:
-	      printf( "Unexpected IDCMP: %d\n", msg->Class );
+	      error( "Unexpected IDCMP: %d\n", (int) msg->Class );
 	      break;
           }
 
@@ -1477,10 +2124,24 @@ read_keyboard_state()
 
 
 uint16
-ui_get_numlock_state(unsigned int state)
+ui_get_numlock_state(unsigned int amiga_qualifiers)
 {
-  // TODO: Find NumLock in state ... :-)
-  return 0;
+  uint16 state = 0;
+
+  if (amiga_numlock) {
+    state |= KBD_FLAG_NUMLOCK;
+  }
+
+  if (amiga_qualifiers & IEQUALIFIER_CAPSLOCK) {
+    state |= KBD_FLAG_CAPITAL;
+  }
+  
+  if (amiga_scrolllock) {
+    state |= KBD_FLAG_SCROLL;
+  }
+
+  printf ("state is now %04x\n", state);
+  return state;
 }
 
 
@@ -1496,7 +2157,8 @@ ui_create_bitmap(int width, int height, uint8 *data)
   {
     InitRastPort( rp );
     
-    bmp = AllocBitMap( width, height, 8, BMF_MINPLANES, amiga_window->RPort->BitMap );
+    bmp = AllocBitMap( width, height, amiga_bpp,
+		       BMF_MINPLANES, amiga_window->RPort->BitMap );
     
     if( bmp != NULL )
     {
@@ -1511,41 +2173,6 @@ ui_create_bitmap(int width, int height, uint8 *data)
     }
   }
 
-//  printf("create_bitmap (%dx%d)\n", width, height );
-#if 0
-  if( width == 16 && height == 16 ) {
-    int x, y;
-    unsigned char* p = data;
-
-    for( y = 0; y < height; ++y ) {
-      for( x = 0; x < width; ++x ) {
-	printf( "%02x ", *p++ );
-      }
-      printf( "\n" );
-    }
-
-    printf( "remapped:\n" );
-    p = data;
-
-    for( y = 0; y < height; ++y ) {
-      for( x = 0; x < width; ++x ) {
-	printf( "%02x ", amiga_pens[*p++] );
-      }
-      printf( "\n" );
-    }
-
-    printf( "expanded:\n" );
-    p = data;
-    
-    for( y = 0; y < height; ++y ) {
-      for( x = 0; x < width; ++x ) {
-	printf( "%03x ", GetRGB4(amiga_window->WScreen->ViewPort.ColorMap, amiga_pens[*p++]));
-      }
-      printf( "\n" );
-    }
-  }
-#endif
-    
   return (HBITMAP) rp;
 }
 
@@ -1553,8 +2180,6 @@ void
 ui_paint_bitmap(int x, int y, int cx, int cy,
 		int width, int height, uint8 *data)
 {
-//  printf("paint_bitmap %d,%d (%dx%d/%dx%d)\n", x, y, cx, cy, width, height);
-  
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
@@ -1565,8 +2190,6 @@ void
 ui_destroy_bitmap(HBITMAP bmp)
 {
   struct RastPort* rp = (struct RastPort*) bmp;
-
-//  printf("destroy_bitmap %x\n", rp );
 
   if( rp != NULL )
   {
@@ -1616,6 +2239,7 @@ ui_create_glyph(int width, int height, uint8 *data)
 void
 ui_destroy_glyph(HGLYPH glyph)
 {
+  WaitBlit();
   xfree( glyph );
 }
 
@@ -1626,7 +2250,6 @@ ui_create_cursor(unsigned int x, unsigned int y, int width,
 {
   struct Cursor* c;
 
-//  printf("create_cursor: %d,%d; %dx%d ", x, y, width, height );
   c = (struct Cursor*) xmalloc( sizeof( *c ) );
   
   if( c != NULL )
@@ -1682,8 +2305,8 @@ ui_create_cursor(unsigned int x, unsigned int y, int width,
             col += 3;
           }
 
-#define CCOL(a,b) CCOL2((a)*2+(b))
-#define CCOL2(a) (a)==0 ? " " : (a)==1 ? "+" : (a)==2 ? "=" : "*"
+/* #define CCOL(a,b) CCOL2((a)*2+(b)) */
+/* #define CCOL2(a) (a)==0 ? " " : (a)==1 ? "+" : (a)==2 ? "=" : "*" */
 /* 	  printf("%02x.%02x ", *p1, *p2); */
 /* 	  printf( "%s", CCOL(*p1 & 0x80, *p2 & 0x80) ); */
 /* 	  printf( "%s", CCOL(*p1 & 0x40, *p2 & 0x40) ); */
@@ -1707,18 +2330,18 @@ ui_create_cursor(unsigned int x, unsigned int y, int width,
 /* 	printf("\n"); */
       }
 
-      InitBitMap( &c->Bitmap, 2, width, height );
+      InitBitMap( &c->BitMap, 2, width, height );
 
-      c->Bitmap.Planes[0] = c->Planes;
-      c->Bitmap.Planes[1] = c->Planes + wordsperrow * 2 * height;
+      c->BitMap.Planes[0] = c->Planes;
+      c->BitMap.Planes[1] = c->Planes + wordsperrow * 2 * height;
 
       c->Pointer = NewObject( NULL, POINTERCLASS,
-                              POINTERA_BitMap,    (ULONG) &c->Bitmap,
+                              POINTERA_BitMap,    (ULONG) &c->BitMap,
                               POINTERA_XOffset,   -x,
                               POINTERA_YOffset,   -y,
                               POINTERA_WordWidth, wordsperrow,
                               POINTERA_XResolution, POINTERXRESN_SCREENRES,
-                              POINTERA_YResolution, POINTERXRESN_SCREENRES,
+                              POINTERA_YResolution, POINTERYRESN_SCREENRESASPECT,
                               TAG_DONE );
       
       if( c->Pointer != NULL )
@@ -1738,7 +2361,6 @@ ui_create_cursor(unsigned int x, unsigned int y, int width,
     }
   }
 
-//  printf( "=> %x\n", c);
   return (HCURSOR) c;
 }
 
@@ -1748,12 +2370,13 @@ ui_set_cursor(HCURSOR cursor)
 {
   struct Cursor* c = (struct Cursor*) cursor;
 
-//  printf("set_cursor %x\n", cursor);
   if( c->Pointer != NULL )
   {
-    SetWindowPointer( amiga_window,
-                      WA_Pointer, (ULONG) c->Pointer,
-                      TAG_DONE );
+    if (!amiga_broken_cursor) {
+      SetWindowPointer( amiga_window,
+			WA_Pointer, (ULONG) c->Pointer,
+			TAG_DONE );
+    }
     amiga_last_cursor = cursor;
   }
 }
@@ -1763,8 +2386,6 @@ void
 ui_destroy_cursor(HCURSOR cursor)
 {
   struct Cursor* c = (struct Cursor*) cursor;
-
-//  printf( "destroy_cursor %x\n", cursor);
 
   if( cursor == amiga_last_cursor )
   {
@@ -1778,6 +2399,7 @@ ui_destroy_cursor(HCURSOR cursor)
       DisposeObject(c->Pointer);
     }
 
+    WaitBlit();
     xfree( c->Planes );
 
     xfree( c );
@@ -1788,7 +2410,7 @@ void
 ui_set_null_cursor(void)
 {
   HCURSOR tmp = amiga_last_cursor;
-//  printf("set_null_cursor\n");
+
   ui_set_cursor( amiga_null_cursor );
   amiga_last_cursor = tmp;
 }
@@ -1799,7 +2421,6 @@ ui_create_colourmap(COLOURMAP *colours)
 {
   ULONG* map;
 
-//  printf( "********** new colormap!!!\n" );
   /* Allocate space for WORD, WORD, ncolours RGB ULONG, ULONG */
 
   map = xmalloc( 2 + 2 + colours->ncolours * 3 * 4 + 4 );
@@ -1886,21 +2507,22 @@ ui_set_colourmap(HCOLOURMAP map)
   if( CyberGfxBase == NULL ||
       GetCyberMapAttr( amiga_window->RPort->BitMap,
                        CYBRMATTR_ISCYBERGFX ) == FALSE ||
-      GetCyberMapAttr( amiga_window->RPort->BitMap, 
+      GetCyberMapAttr( amiga_window->RPort->BitMap,
                        CYBRMATTR_PIXFMT ) == PIXFMT_LUT8 )
   {
     struct RastPort temprp;
     UBYTE*          buffer;
 
-    // Pen for LUT may have changed: Fix screen! 
+    // Pen for LUT may have changed: Fix screen!
 
-    buffer = xmalloc( g_width );
+    buffer = amiga_get_tmp_buffer( g_width );
 
     if( buffer != NULL )
     {
       InitRastPort(&temprp);
 
-      temprp.BitMap = AllocBitMap( g_width, 1, 8, BMF_MINPLANES, amiga_window->RPort->BitMap );
+      temprp.BitMap = AllocBitMap( g_width, 1, amiga_bpp,
+				   BMF_MINPLANES, amiga_window->RPort->BitMap );
 
       if( temprp.BitMap != NULL)
       {
@@ -1930,8 +2552,6 @@ ui_set_colourmap(HCOLOURMAP map)
         WaitBlit();
         FreeBitMap(temprp.BitMap);
       }
-      
-      xfree( buffer );
     }
   }
 }
@@ -1941,21 +2561,16 @@ void
 ui_set_clip(int x, int y, int cx, int cy)
 {
   struct Region* r;
-
+  
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
-
-  if( amiga_old_region != NULL )
-  {
-    ui_reset_clip();
-  }
 
   r = NewRegion();
   
   if( r != NULL )
   {
     struct Rectangle rect;
-    
+   
     rect.MinX = x;
     rect.MaxX = x + cx - 1;
     rect.MinY = y;
@@ -1963,10 +2578,16 @@ ui_set_clip(int x, int y, int cx, int cy)
     
     OrRectRegion( r, &rect );
     
-    LockLayer( 0, amiga_window->WLayer );
-    amiga_old_region = InstallClipRegion( amiga_window->WLayer, r );
-    UnlockLayer( amiga_window->WLayer );
+    r = InstallClipRegion( amiga_window->WLayer, r );
+
+    if( r != NULL )
+    {
+      DisposeRegion( r );
+    }
+    
   }
+
+  amiga_clipping = TRUE;
 }
 
 
@@ -1975,16 +2596,14 @@ ui_reset_clip()
 {
   struct Region* r;
 
-  LockLayer( 0, amiga_window->WLayer );
-  r = InstallClipRegion( amiga_window->WLayer, amiga_old_region );
-  UnlockLayer( amiga_window->WLayer );
-
+  r = InstallClipRegion( amiga_window->WLayer, NULL );
+  
   if( r != NULL )
   {
     DisposeRegion( r );
   }
 
-  amiga_old_region = NULL;
+  amiga_clipping = FALSE;
 }
 
 
@@ -2002,51 +2621,62 @@ ui_destblt(uint8 opcode,
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
-  ClipBlit( amiga_window->RPort, x, y,
-            amiga_window->RPort, x, y,
-            cx, cy,
-            opcode << 4 );
-//  printf("destblit\n");
+  amiga_blt_rastport( amiga_window->RPort, x, y,
+		      amiga_window->RPort, x, y,
+		      cx, cy,
+		      opcode << 4 );
 }
 
+
+static uint8 hatch_patterns[] = {
+#if 0
+	0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00,	/* 0 - bsHorizontal */
+	0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,	/* 1 - bsVertical */
+	0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,	/* 2 - bsFDiagonal */
+	0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,	/* 3 - bsBDiagonal */
+	0x08, 0x08, 0x08, 0xff, 0x08, 0x08, 0x08, 0x08,	/* 4 - bsCross */
+	0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81	/* 5 - bsDiagCross */
+#else
+	0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff,	/* 0 - bsHorizontal */
+	0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7, 0xf7,	/* 1 - bsVertical */ 
+	0x7f, 0xbf, 0xdf, 0xef, 0xf7, 0xfb, 0xfd, 0xfe,	/* 2 - bsFDiagonal */
+	0xfe, 0xfd, 0xfb, 0xf7, 0xef, 0xdf, 0xbf, 0x7f,	/* 3 - bsBDiagonal */
+	0xf7, 0xf7, 0xf7, 0x00, 0xf7, 0xf7, 0xf7, 0xf7,	/* 4 - bsCross */    
+	0x7e, 0xbd, 0xdb, 0xe7, 0xe7, 0xdb, 0xbd, 0x7e,	/* 5 - bsDiagCross */
+#endif
+};
 
 void
 ui_patblt(uint8 opcode,
 	  /* dest */ int x, int y, int cx, int cy,
 	  /* brush */ BRUSH *brush, int bgcolour, int fgcolour)
 {
-//  opcode &= 15;
-
+  uint8* pattern = brush->pattern;
+    
   // TODO: This function is totally fucked up and shout be rewritten
   
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
-/*   printf( "Doing %d on (%d,%d)-(%d,%d) using brush %08x, fg=%d bg=%d (%03x, %03x)\n", */
-/* 	  opcode, x, y, x+cx-1, y+cy-1, brush, fgcolour, bgcolour, */
-/* 	  GetRGB4(amiga_window->WScreen->ViewPort.ColorMap, amiga_pens[fgcolour]), */
-/* 	  GetRGB4(amiga_window->WScreen->ViewPort.ColorMap, amiga_pens[bgcolour]) */
-/*     ); */
-  
   switch (brush->style)
   {
     case 0:	/* Solid */
-      //    printf( "solid %dx%d op %d\n", cx, cy, opcode );
-
-      ClipBlit( amiga_window->RPort, x, y, // Not really used
-                amiga_window->RPort, x, y,
-                cx, cy,
-                ( opcode ^ 3 ) << 4   /* B is always 1 */ );
+      amiga_blt_rastport( amiga_window->RPort, x, y, // Not really used
+			  amiga_window->RPort, x, y,
+			  cx, cy,
+			  ( opcode ^ 3 ) << 4   /* B is always 1 */ );
       break;
+
+    case 2:     /* Hatch */
+      pattern = hatch_patterns + brush->pattern[0] * 8;
 
     case 3:	/* Pattern */
     {
       struct RastPort rp;
 
-      printf( "pattern %dx%d op %d\n", cx, cy, opcode );
       InitRastPort( &rp );
     
-      rp.BitMap = AllocBitMap( cx, cy, 8, BMF_MINPLANES, amiga_window->RPort->BitMap );
+      rp.BitMap = amiga_get_tmp_bitmap( cx, cy );
     
       if( rp.BitMap != NULL )
       {
@@ -2059,37 +2689,30 @@ ui_patblt(uint8 opcode,
         {
           UBYTE mask;
         
-          mask = brush->pattern[ ( v + brush->yorigin ) & 7 ];
+          mask = pattern[ ( v + brush->yorigin ) & 7 ];
 
           for( h = 0; h < cx; ++h )
           {
-            if( mask & ( 1 << ( ( h + brush->xorigin ) & 7 ) ) )
+            if( ( mask & ( 1 << ( ( h + brush->xorigin ) & 7 ) ) ) == 0 )
             {
               SetAPen( &rp, fgpen );
-//	      printf("*");
             }
             else
             {
               SetAPen( &rp, bgpen );
-//	      printf(" ");
             }
     
             WritePixel( &rp, h, v );
           }
-//	  printf("\n");
         }
 
 	amiga_release_pen( bgpen );
 	amiga_release_pen( fgpen );
 	
-	BltBitMapRastPort( rp.BitMap, 0, 0,
-			   amiga_window->RPort, x, y,
-			   cx, cy,
-			   opcode << 4 );
- 
-	WaitBlit();
-        FreeBitMap( rp.BitMap );
-
+	WorkingBltBitMapRastPort( rp.BitMap, 0, 0,
+				  amiga_window->RPort, x, y,
+				  cx, cy,
+				  opcode << 4 );
       }
 
       break;
@@ -2098,6 +2721,7 @@ ui_patblt(uint8 opcode,
     default:
       unimpl("brush %d\n", brush->style);
   }
+
 }
 
 
@@ -2112,11 +2736,10 @@ ui_screenblt(uint8 opcode,
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
-  ClipBlit( amiga_window->RPort, srcx, srcy,
-            amiga_window->RPort, x, y,
-            cx, cy,
-            opcode << 4 );
-//  printf("screenblt\n");
+  amiga_blt_rastport( amiga_window->RPort, srcx, srcy,
+		      amiga_window->RPort, x, y,
+		      cx, cy,
+		      opcode << 4 );
 }
 
 
@@ -2128,11 +2751,10 @@ ui_memblt(uint8 opcode,
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
-  ClipBlit( (struct RastPort*) src, srcx, srcy,
-            amiga_window->RPort, x, y,
-            cx, cy,
-            opcode << 4 );
-//  printf("memblt (opcode=%x) %d,%d (%dx%d)\n", opcode, x, y, cx, cy);
+  amiga_blt_rastport( (struct RastPort*) src, srcx, srcy,
+		      amiga_window->RPort, x, y,
+		      cx, cy,
+		      opcode << 4 );
 }
 
 void
@@ -2166,9 +2788,6 @@ ui_triblt(uint8 opcode,
       unimpl("triblt 0x%x\n", opcode);
       ui_memblt(ROP2_COPY, x, y, cx, cy, src, srcx, srcy);
   }
-
-// printf( "Did %d on (%d,%d)-(%d,%d) from bitmap %08x: %d, %d using brush %08x, fg=%d bg=%d\n", 
-//         opcode, x, y, x+cx-1, y+cy-1, src, srcx, srcy, brush, fgcolour, bgcolour );
 }
 
 void
@@ -2178,7 +2797,6 @@ ui_line(uint8 opcode,
 {
   LONG amiga_pen = amiga_obtain_pen( pen->colour );
 
-//  printf( "line\n" );
   startx += amiga_window->BorderLeft;
   starty += amiga_window->BorderTop;
 
@@ -2187,8 +2805,7 @@ ui_line(uint8 opcode,
 
   // TODO: Use opcode, style and width
 
-  SetAPen( amiga_window->RPort, amiga_pen );
-  SetDrMd( amiga_window->RPort, JAM1 );
+  SetABPenDrMd( amiga_window->RPort, amiga_pen, 0, JAM1 );
   Move( amiga_window->RPort, startx, starty );
   Draw( amiga_window->RPort, endx, endy );
 
@@ -2205,10 +2822,7 @@ ui_rect(
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
-//  printf( "rect: %d,%d %dx%d, color %x, pen %x\n", x, y, cx, cy, colour, pen );
-  
-  SetAPen( amiga_window->RPort, pen );
-  SetDrMd( amiga_window->RPort, JAM1 );
+  SetABPenDrMd( amiga_window->RPort, pen, 0, JAM1 );
   RectFill( amiga_window->RPort, x, y, x + cx - 1, y + cy - 1 );
 
   amiga_release_pen( pen );
@@ -2224,22 +2838,11 @@ ui_draw_glyph(int mixmode,
   LONG bgpen = amiga_obtain_pen( bgcolour );
   LONG fgpen = amiga_obtain_pen( fgcolour );
 
-  SetDrMd( amiga_window->RPort, JAM1 );
-
-  if( mixmode != MIX_TRANSPARENT )
-  {
-    SetAPen( amiga_window->RPort, bgpen );
-    RectFill( amiga_window->RPort, x, y, x + cx - 1, y + cy - 1 );
-  }
-
-  // TODO: Use srcx, srcy
-
-  SetAPen( amiga_window->RPort, fgpen );
-  SetAfPt( amiga_window->RPort, &amiga_solid_pattern, 0 );
-  BltPattern( amiga_window->RPort, g->Data, 
-              x, y, x + cx - 1 , y + cy - 1, 
-              g->BytesPerRow );
-
+  SetABPenDrMd( amiga_window->RPort, fgpen, bgpen,
+		mixmode == MIX_TRANSPARENT ? JAM1 : JAM2 );
+  BltTemplate( g->Data + g->BytesPerRow * srcy, srcx, g->BytesPerRow,
+	       amiga_window->RPort, x, y, cx, cy );
+  
   amiga_release_pen( bgpen );
   amiga_release_pen( fgpen );
 }
@@ -2249,41 +2852,33 @@ ui_draw_glyph(int mixmode,
 {\
   glyph = cache_get_font (font, ttext[idx]);\
   if (!(flags & TEXT2_IMPLICIT_X))\
+  {\
+    xyoffset = ttext[++idx];\
+    if ((xyoffset & 0x80))\
     {\
-      xyoffset = ttext[++idx];\
-      if ((xyoffset & 0x80))\
-        {\
-          if (flags & TEXT2_VERTICAL)\
-            y += ttext[++idx] | (ttext[++idx] << 8);\
-          else\
-            x += ttext[++idx] | (ttext[++idx] << 8);\
-          idx += 2;\
-        }\
+      if (flags & TEXT2_VERTICAL)\
+        y += ttext[idx+1] | (ttext[idx+2] << 8);\
       else\
-        {\
-          if (flags & 0x04) /* vertical text */\
-            y += xyoffset;\
-          else\
-            x += xyoffset;\
-        }\
+        x += ttext[idx+1] | (ttext[idx+2] << 8);\
+      idx += 2;\
     }\
+    else\
+    {\
+      if (flags & TEXT2_VERTICAL)\
+        y += xyoffset;\
+      else\
+        x += xyoffset;\
+    }\
+  }\
   if (glyph != NULL)\
-    {\
-/*    if (flags & 0x04) // vertical text\
-      ui_draw_glyph (mixmode, x + (short) glyph->baseline,\
-      y + (short) glyph->offset,\
-      glyph->width, glyph->height,\
-      glyph->pixmap, 0, 0, bgcolour, fgcolour,\
-      (HBITMAP) pixmap);\
-      else\
-*/\
-      ui_draw_glyph (mixmode, x + (short) glyph->offset,\
-                     y + (short) glyph->baseline,\
-                     glyph->width, glyph->height,\
-                     glyph->pixmap, 0, 0, bgcolour, fgcolour);\
-      if (flags & TEXT2_IMPLICIT_X)\
-        x += glyph->width;\
-    }\
+  {\
+    ui_draw_glyph (mixmode, x + (short) glyph->offset,\
+                   y + (short) glyph->baseline,\
+                   glyph->width, glyph->height,\
+                   glyph->pixmap, 0, 0, bgcolour, fgcolour);\
+    if (flags & TEXT2_IMPLICIT_X)\
+      x += glyph->width;\
+  }\
 }
 
 void
@@ -2300,18 +2895,25 @@ ui_draw_text (uint8 font, uint8 flags, int mixmode, int x, int y,
   x += amiga_window->BorderLeft;
   y += amiga_window->BorderTop;
 
+  /* Sometimes, the boxcx value is something really large, like
+     32691. This makes XCopyArea fail with Xvnc. The code below
+     is a quick fix. */
+  if (boxx + boxcx > g_width)
+  {
+    boxcx = g_width - boxx;
+  }
+  
   boxx += amiga_window->BorderLeft;
   boxy += amiga_window->BorderTop;
 
   clipx += amiga_window->BorderLeft;
   clipy += amiga_window->BorderTop;
 
-  SetAPen( amiga_window->RPort, bgpen );
-  SetDrMd( amiga_window->RPort, JAM1 );
+  SetABPenDrMd( amiga_window->RPort, bgpen, 0, JAM1 );
 
   if (boxcx > 1)
   {
-    RectFill( amiga_window->RPort, 
+    RectFill( amiga_window->RPort,
 	      boxx, boxy, boxx + boxcx - 1, boxy + boxcy - 1 );
   }
   else if (mixmode == MIX_OPAQUE)
@@ -2323,51 +2925,51 @@ ui_draw_text (uint8 font, uint8 flags, int mixmode, int x, int y,
   amiga_release_pen( bgpen );
   
   /* Paint text, character by character */
-
-  for(i=0;i<length;)
+  for (i = 0; i < length;)
   {
     switch (text[i])
     {
       case 0xff:
-	if (i+2<length)
-	  cache_put_text (text[i+1], text, text[i+2]);
+	if (i + 2 < length)
+	  cache_put_text(text[i + 1], text, text[i + 2]);
 	else
 	{
 	  error("this shouldn't be happening\n");
-	  break;
+	  return;
 	}
 	/* this will move pointer from start to first character after FF command */
-	length-=i+3;
-	text=&(text[i+3]);
-	i=0;
+	length -= i + 3;
+	text = &(text[i + 3]);
+	i = 0;
 	break;
 
       case 0xfe:
-	entry = cache_get_text (text[i+1]);
-	if (entry!=NULL)
+	entry = cache_get_text(text[i + 1]);
+	if (entry != NULL)
 	{
-	  if ((((uint8 *)(entry->data))[1] == 0 ) && (!(flags & TEXT2_IMPLICIT_X)))
+	  if ((((uint8 *) (entry->data))[1] ==
+	       0) && (!(flags & TEXT2_IMPLICIT_X)))
 	  {
 	    if (flags & TEXT2_VERTICAL)
-	      y += text[i+2];
+	      y += text[i + 2];
 	    else
-	      x += text[i+2];
-	    for (j = 0; j < entry->size; j++)
-	      DO_GLYPH(((uint8 *) (entry->data)), j);
+	      x += text[i + 2];
 	  }
-	  if (i+2<length) 
-	    i+=3;
-	  else
-	    i+=2;
-	  length-=i;
-	  /* this will move pointer from start to first character after FE command */
-	  text=&(text[i]);
-	  i=0;
+	  for (j = 0; j < entry->size; j++)
+	    DO_GLYPH(((uint8 *) (entry->data)), j);
 	}
+	if (i + 2 < length)
+	  i += 3;
+	else
+	  i += 2;
+	length -= i;
+	/* this will move pointer from start to first character after FE command */
+	text = &(text[i]);
+	i = 0;
 	break;
 
       default:
-	DO_GLYPH(text,i);
+	DO_GLYPH(text, i);
 	i++;
 	break;
     }
@@ -2396,7 +2998,7 @@ ui_desktop_save(uint32 offset, int x, int y, int cx, int cy)
 
   bytesperrow = ( (cx + 15) & ~15 ) * bytesperpixel;
 
-  buffer = xmalloc( bytesperrow * cy );
+  buffer = amiga_get_tmp_buffer( bytesperrow * cy );
 
   if( buffer != NULL )
   {
@@ -2406,7 +3008,6 @@ ui_desktop_save(uint32 offset, int x, int y, int cx, int cy)
 
     offset *= bytesperpixel;
     cache_put_desktop( offset, cx, cy, bytesperrow, bytesperpixel, buffer );
-    xfree( buffer );
   }
 }
 
@@ -2438,30 +3039,4 @@ ui_desktop_restore(uint32 offset, int x, int y, int cx, int cy)
                               x, y, cx, cy,
                               bytesperpixel != 1 );
   }
-}
-
-/*** Clipboard handling ***/
-
-void
-ui_clip_format_announce(uint8 * data, uint32 length)
-{
-  printf( "ui_clip_format_announce (%d bytes) '%s'\n", length, data );
-}
-
-void ui_clip_handle_data(uint8 * data, uint32 length)
-{
-  printf( "ui_clip_handle_data (%d bytes) '%s'\n", length, data );
-}
-
-void ui_clip_request_data(uint32 format)
-{
-  printf( "ui_clip_request_data (format %x)\n", format );
-  cliprdr_send_data(NULL, 0);
-}
-
-void ui_clip_sync(void)
-{
-  printf( "ui_clip_sync\n" );
-
-  cliprdr_send_text_format_announce();
 }
