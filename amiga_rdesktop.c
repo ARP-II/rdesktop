@@ -85,9 +85,15 @@ extern RDPDR_DEVICE g_rdpdr_device[];
 extern uint32 g_num_devices;
 extern char *g_rdpdr_clientname;
 
-static const char version[] = "$VER: RDesktop 1.3.1cvs-Amiga-beta-1 (22.05.2004)"
+static const char version[] = "$VER: RDesktop 1.3.1cvs-"
+#ifdef __MORPHOS__
+                              "MorphOS"
+#else
+                              "AmigaOS"
+#endif
+                              " (19.12.2004)"
                               "©2001-2004 Martin Blom; "
-                              "©1999-2004 Matthew Chapman et al.\r\n";
+                              "©1999-2004 Matthew Chapman et al.";
 
 struct Library*       AslBase       = NULL;
 struct Library*       CyberGfxBase  = NULL;
@@ -140,18 +146,10 @@ static struct WBStartup*  wb_msg = NULL;
 static Bool
 read_password(char *password, int size)
 {
-//	struct termios tios;
-  Bool ret = False;
-  int istty = 0;
+  Bool ret = False;  
   char *p;
 
-//	if (tcgetattr(STDIN_FILENO, &tios) == 0)
-  {
-    fprintf(stderr, "Password: ");
-//		tios.c_lflag &= ~ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    istty = 1;
-  }
+  fprintf(stderr, "Password: \e[8m");
 
   if (fgets(password, size, stdin) != NULL)
   {
@@ -163,12 +161,7 @@ read_password(char *password, int size)
       *p = 0;
   }
 
-  if (istty)
-  {
-//		tios.c_lflag |= ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    fprintf(stderr, "\n");
-  }
+  fprintf(stderr, "\e[28m\n");
 
   return ret;
 }
@@ -236,7 +229,7 @@ cleanup(void)
   CloseLibrary( LayersBase );
   LayersBase = NULL;
 
-  CloseLibrary( UtilityBase );
+  CloseLibrary( (struct Library*) UtilityBase );
   UtilityBase = NULL;
 
   CloseLibrary( WorkbenchBase );
@@ -306,7 +299,7 @@ main(int argc, char *argv[])
   }
 
 
-  UtilityBase = OpenLibrary( "utility.library", 37 );
+  UtilityBase = (struct UtilityBase*) OpenLibrary( "utility.library", 37 );
   
   if( UtilityBase == NULL )
   {
@@ -564,10 +557,12 @@ main(int argc, char *argv[])
       warning( "The AUDIO argument is ignored when REMOTEAUDIO is used.\n");
     }
   }
+#ifdef WITH_RDPSND
   else
   {
     g_rdpsnd = True;
   }
+#endif
 	
   if( a_title != NULL) STRNCPY(g_title, a_title, sizeof(g_title));
 
@@ -718,6 +713,9 @@ main(int argc, char *argv[])
     return RETURN_WARN;
 }
 
+void
+amiga_req(char* prefix, char* txt);
+
 static void
 showmsg(char* prefix, char* format, va_list ap)
 {
@@ -732,14 +730,6 @@ showmsg(char* prefix, char* format, va_list ap)
   }
   else
   {
-    struct EasyStruct es =  {
-      sizeof (struct EasyStruct),
-      0,
-      (STRPTR) "RDesktop",
-      (STRPTR) "%s: %s",
-      "OK"
-    };
-    ULONG args[] = { (ULONG) prefix, (ULONG) txt };
     int lf = strlen( txt ) - 1;
 
     if( lf >= 0 &&  txt[ lf ] == '\n' )
@@ -747,7 +737,7 @@ showmsg(char* prefix, char* format, va_list ap)
       txt[ lf ] = '\0';
     }
     
-    EasyRequestArgs( NULL, &es, NULL, args );
+    amiga_req( prefix, txt );
   }
 }
 
@@ -783,3 +773,23 @@ unimpl(char *format, ...)
   showmsg( "NOT IMPLEMENTED", format, ap );
   va_end(ap);
 }
+
+
+
+#ifdef __ixemul__
+
+/* This function is missing from ixemul.library */
+
+#include <stdio.h>
+#include <stdarg.h>
+
+void __eprintf(const char *format,...) /* for asserts */
+{
+  va_list args;
+  va_start(args,format);
+  vfprintf(stderr,format,args);
+  va_end(args);
+  abort();
+}
+
+#endif
