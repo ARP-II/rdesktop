@@ -1,7 +1,7 @@
 /*
   rdesktop: A Remote Desktop Protocol client.
   Amiga front-end etc
-  Copyright (C) Martin Blom 2004
+  Copyright (C) Martin Blom 2004-2005
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -33,6 +33,7 @@
 #include <proto/exec.h>
 #include <proto/graphics.h>
 #include <proto/icon.h>
+#include <proto/iffparse.h>
 #include <proto/intuition.h>
 #include <proto/layers.h>
 #include <proto/utility.h>
@@ -85,13 +86,20 @@ extern RDPDR_DEVICE g_rdpdr_device[];
 extern uint32 g_num_devices;
 extern char *g_rdpdr_clientname;
 
-static const char version[] = "$VER: RDesktop 1.3.1cvs-Amiga-beta-1 (22.05.2004)"
-                              "©2001-2004 Martin Blom; "
-                              "©1999-2004 Matthew Chapman et al.\r\n";
+static const char version[] = "$VER: RDesktop 1.3.1cvs-"
+#ifdef __MORPHOS__
+                              "MorphOS"
+#else
+                              "AmigaOS"
+#endif
+                              " (07.01.2005)"
+                              "©2001-2005 Martin Blom; "
+                              "©1999-2004 Matthew Chapman et al.";
 
 struct Library*       AslBase       = NULL;
 struct Library*       CyberGfxBase  = NULL;
 struct GfxBase*       GfxBase       = NULL;
+struct Library*       IFFParseBase  = NULL;
 struct Library*       IconBase      = NULL;
 struct IntuitionBase* IntuitionBase = NULL;
 struct Library*       LayersBase    = NULL;
@@ -140,18 +148,10 @@ static struct WBStartup*  wb_msg = NULL;
 static Bool
 read_password(char *password, int size)
 {
-//	struct termios tios;
-  Bool ret = False;
-  int istty = 0;
+  Bool ret = False;  
   char *p;
 
-//	if (tcgetattr(STDIN_FILENO, &tios) == 0)
-  {
-    fprintf(stderr, "Password: ");
-//		tios.c_lflag &= ~ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    istty = 1;
-  }
+  fprintf(stderr, "Password: \e[8m");
 
   if (fgets(password, size, stdin) != NULL)
   {
@@ -163,12 +163,7 @@ read_password(char *password, int size)
       *p = 0;
   }
 
-  if (istty)
-  {
-//		tios.c_lflag |= ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    fprintf(stderr, "\n");
-  }
+  fprintf(stderr, "\e[28m\n");
 
   return ret;
 }
@@ -186,7 +181,11 @@ parse_server_and_port(char *server)
   }
 }
 
-enum { UI_INIT = 1, RDPSND_INIT, RDPDR_INIT, RDP_CONNECT, UI_CREATE_WINDOW };
+enum { UI_INIT          = 1,
+       RDPSND_INIT      = 2,
+       RDPDR_INIT       = 4,
+       RDP_CONNECT      = 8,
+       UI_CREATE_WINDOW = 16};
 
 static int startup = 0;
 
@@ -197,27 +196,27 @@ cleanup(void)
   {
     FreeDiskObject( amiga_icon );
   }
-  
-  switch (startup)
-  {
-    case UI_CREATE_WINDOW:
-      cache_destroy();
-      ui_destroy_window();
 
-    case RDP_CONNECT:
-      DEBUG(("Disconnecting...\n"));
-      rdp_disconnect();
-
-    case RDPDR_INIT:
-    case RDPSND_INIT:
+  if (startup & RDPSND_INIT) {
 #ifdef WITH_RDPSND
       rdpsnd_deinit();
 #endif
-
-    case UI_INIT:
-      ui_deinit();
   }
 
+  if (startup & UI_CREATE_WINDOW) {
+    cache_destroy();
+    ui_destroy_window();
+  }
+
+  if (startup & RDP_CONNECT) {  
+    DEBUG(("Disconnecting...\n"));
+    rdp_disconnect();
+  }
+
+  if (startup & UI_INIT) {
+    ui_deinit();
+  }
+  
   CloseLibrary( CyberGfxBase );
   CyberGfxBase = NULL;
 
@@ -230,13 +229,16 @@ cleanup(void)
   CloseLibrary( (struct Library*) IntuitionBase );
   IntuitionBase = NULL;
 
+  CloseLibrary( IFFParseBase );
+  IFFParseBase = NULL;
+
   CloseLibrary( IconBase );
   IconBase = NULL;
   
   CloseLibrary( LayersBase );
   LayersBase = NULL;
 
-  CloseLibrary( UtilityBase );
+  CloseLibrary( (struct Library*) UtilityBase );
   UtilityBase = NULL;
 
   CloseLibrary( WorkbenchBase );
@@ -289,6 +291,13 @@ main(int argc, char *argv[])
     error( "Unable to open '%s'.\n", "icon.library" );
   }
       
+  IFFParseBase = OpenLibrary("iffparse.library", 39);
+
+  if( IFFParseBase == NULL )
+  {
+    error( "Unable to open '%s'.\n", "iffparse.library" );
+  }
+
   IntuitionBase = (struct IntuitionBase*) OpenLibrary( "intuition.library", 39 );
   
   if( IntuitionBase == NULL )
@@ -306,7 +315,7 @@ main(int argc, char *argv[])
   }
 
 
-  UtilityBase = OpenLibrary( "utility.library", 37 );
+  UtilityBase = (struct UtilityBase*) OpenLibrary( "utility.library", 37 );
   
   if( UtilityBase == NULL )
   {
@@ -564,10 +573,12 @@ main(int argc, char *argv[])
       warning( "The AUDIO argument is ignored when REMOTEAUDIO is used.\n");
     }
   }
+#ifdef WITH_RDPSND
   else
   {
     g_rdpsnd = True;
   }
+#endif
 	
   if( a_title != NULL) STRNCPY(g_title, a_title, sizeof(g_title));
 
@@ -680,22 +691,22 @@ main(int argc, char *argv[])
   if (!ui_init())
     return RETURN_FAIL;
 
-  startup = UI_INIT;
+  startup |= UI_INIT;
 	
 #ifdef WITH_RDPSND
   if (g_rdpsnd)
   {
     rdpsnd_init();
-    startup = RDPSND_INIT;
+    startup |= RDPSND_INIT;
   }
 #endif
   rdpdr_init();
-  startup = RDPDR_INIT;
+  startup |= RDPDR_INIT;
 
   if (!rdp_connect(server, flags, domain, password, shell, directory))
     return RETURN_FAIL;
 
-  startup = RDP_CONNECT;
+  startup |= RDP_CONNECT;
 	
   /* By setting encryption to False here, we have an encrypted login 
      packet but unencrypted transfer of other packets */
@@ -708,7 +719,7 @@ main(int argc, char *argv[])
   cache_create();
   if (ui_create_window())
   {
-    startup = UI_CREATE_WINDOW;
+    startup |= UI_CREATE_WINDOW;
     rdp_retval = rdp_main_loop();
   }
 	
@@ -717,6 +728,9 @@ main(int argc, char *argv[])
   else
     return RETURN_WARN;
 }
+
+void
+amiga_req(char* prefix, char* txt);
 
 static void
 showmsg(char* prefix, char* format, va_list ap)
@@ -732,14 +746,6 @@ showmsg(char* prefix, char* format, va_list ap)
   }
   else
   {
-    struct EasyStruct es =  {
-      sizeof (struct EasyStruct),
-      0,
-      (STRPTR) "RDesktop",
-      (STRPTR) "%s: %s",
-      "OK"
-    };
-    ULONG args[] = { (ULONG) prefix, (ULONG) txt };
     int lf = strlen( txt ) - 1;
 
     if( lf >= 0 &&  txt[ lf ] == '\n' )
@@ -747,7 +753,7 @@ showmsg(char* prefix, char* format, va_list ap)
       txt[ lf ] = '\0';
     }
     
-    EasyRequestArgs( NULL, &es, NULL, args );
+    amiga_req( prefix, txt );
   }
 }
 
@@ -783,3 +789,23 @@ unimpl(char *format, ...)
   showmsg( "NOT IMPLEMENTED", format, ap );
   va_end(ap);
 }
+
+
+
+#ifdef __ixemul__
+
+/* This function is missing from ixemul.library */
+
+#include <stdio.h>
+#include <stdarg.h>
+
+void __eprintf(const char *format,...) /* for asserts */
+{
+  va_list args;
+  va_start(args,format);
+  vfprintf(stderr,format,args);
+  va_end(args);
+  abort();
+}
+
+#endif
