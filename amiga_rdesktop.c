@@ -85,9 +85,9 @@ extern RDPDR_DEVICE g_rdpdr_device[];
 extern uint32 g_num_devices;
 extern char *g_rdpdr_clientname;
 
-static const char version[] = "$VER: RDesktop 1.3.1cvs-Amiga-beta-1 (22.05.2004)"
+static const char version[] = "$VER: RDesktop 1.3.1cvs-Amiga-beta-4 (28.05.2004)"
                               "©2001-2004 Martin Blom; "
-                              "©1999-2004 Matthew Chapman et al.\r\n";
+                              "©1999-2004 Matthew Chapman et al.";
 
 struct Library*       AslBase       = NULL;
 struct Library*       CyberGfxBase  = NULL;
@@ -140,18 +140,10 @@ static struct WBStartup*  wb_msg = NULL;
 static Bool
 read_password(char *password, int size)
 {
-//	struct termios tios;
-  Bool ret = False;
-  int istty = 0;
+  Bool ret = False;  
   char *p;
 
-//	if (tcgetattr(STDIN_FILENO, &tios) == 0)
-  {
-    fprintf(stderr, "Password: ");
-//		tios.c_lflag &= ~ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    istty = 1;
-  }
+  fprintf(stderr, "Password: \e[8m");
 
   if (fgets(password, size, stdin) != NULL)
   {
@@ -163,12 +155,7 @@ read_password(char *password, int size)
       *p = 0;
   }
 
-  if (istty)
-  {
-//		tios.c_lflag |= ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    fprintf(stderr, "\n");
-  }
+  fprintf(stderr, "\e[28m\n");
 
   return ret;
 }
@@ -564,10 +551,12 @@ main(int argc, char *argv[])
       warning( "The AUDIO argument is ignored when REMOTEAUDIO is used.\n");
     }
   }
+#ifdef WITH_RDPSND
   else
   {
     g_rdpsnd = True;
   }
+#endif
 	
   if( a_title != NULL) STRNCPY(g_title, a_title, sizeof(g_title));
 
