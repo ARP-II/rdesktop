@@ -1,7 +1,7 @@
 # @configure_input@
 
 srcdir		= @srcdir@
-rdesktop_srcdir	= $(srcdir)/rdesktop-2004-04-17-0800
+rdesktop_srcdir	= $(srcdir)/rdesktop-2004-04-17-0600
 
 
 CC		= @CC@
@@ -10,11 +10,15 @@ CFLAGS		= @CFLAGS@
 LDFLAGS		= @LDFLAGS@
 LDLIBS		= @LIBS@ -s
 
+LHA		= lha
+LHA_ADD		= -ao5
+LHA_CREATE	= -co5
+
 VPATH		= $(srcdir) $(rdesktop_srcdir)
 
 RDESKTOP	= RDesktop
 
-OBJECTS		= amiga_rdesktop.o amiga.o rdpsnd_ahi.o getopt.o getopt1.o eprintf.o \
+OBJECTS		= amiga_rdesktop.o amiga.o rdpsnd_ahi.o eprintf.o \
 		  rdesktop.o tcp.o iso.o mcs.o secure.o licence.o rdp.o \
 		  orders.o bitmap.o cache.o rdp5.o channels.o rdpdr.o \
 		  printercache.o cliprdr.o rdpsnd.o \
@@ -29,13 +33,14 @@ clean:
 	$(RM) $(RDESKTOP) $(OBJECTS) $(DEPS) config.log
 
 distclean:	clean
-	$(RM) config.h stamp-h.in Makefile
+	$(RM) config.h config.status stamp-h.in Makefile RDesktop.readme 
 
 $(RDESKTOP): 	$(OBJECTS)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) $(OUTPUT_OPTION)
 
 lha:		$(RDESKTOP)
-	lha -ao5 $(RDESKTOP).lha $(RDESKTOP) $(RDESKTOP).readme *.info 
+	$(LHA) $(LHA_CREATE) $(RDESKTOP).lha $(RDESKTOP) $(RDESKTOP).readme COPYING
+	find * -name '*.info' -exec $(LHA) $(LHA_ADD) $(RDESKTOP).lha "{}" \;
 
 %.d:		%.c
 	$(CC) $(CPPFLAGS) -M $< $(OUTPUT_OPTION)
