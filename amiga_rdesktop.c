@@ -1,7 +1,7 @@
 /*
   rdesktop: A Remote Desktop Protocol client.
   Amiga front-end etc
-  Copyright (C) Martin Blom 2004
+  Copyright (C) Martin Blom 2004-2005
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -33,10 +33,18 @@
 #include <proto/exec.h>
 #include <proto/graphics.h>
 #include <proto/icon.h>
+#include <proto/iffparse.h>
 #include <proto/intuition.h>
+#include <proto/keymap.h>
 #include <proto/layers.h>
 #include <proto/utility.h>
 #include <proto/wb.h>
+
+#ifdef __amigaos4__
+# include <proto/bsdsocket.h>
+# include <proto/usergroup.h>
+# include <proto/amissl.h>
+#endif
 
 #include <ctype.h>		/* isalpha */
 #include <stdarg.h>		/* va_list va_start va_end */
@@ -85,73 +93,175 @@ extern RDPDR_DEVICE g_rdpdr_device[];
 extern uint32 g_num_devices;
 extern char *g_rdpdr_clientname;
 
-static const char version[] = "$VER: RDesktop 1.3.1cvs-Amiga-beta-1 (22.05.2004)"
-                              "©2001-2004 Martin Blom; "
-                              "©1999-2004 Matthew Chapman et al.\r\n";
+#ifndef ForeachNode
+#define ForeachNode(list,node) for (node = ((struct List*) list)->lh_Head; node->ln_Succ != NULL; node = node->ln_Succ)
+#endif
 
-struct Library*       AslBase       = NULL;
-struct Library*       CyberGfxBase  = NULL;
-struct GfxBase*       GfxBase       = NULL;
-struct Library*       IconBase      = NULL;
-struct IntuitionBase* IntuitionBase = NULL;
-struct Library*       LayersBase    = NULL;
-struct UtilityBase*   UtilityBase   = NULL;
-struct Library*       WorkbenchBase = NULL;
+const char version[] = "$VER: RDesktop 1.3.1cvs-"
+#ifdef __MORPHOS__
+                              "MorphOS"
+#else
+                              "AmigaOS"
+#endif
+                              " (29.01.2005)"
+                              "©2001-2005 Martin Blom; "
+                              "©1999-2004 Matthew Chapman et al.";
+
+#ifdef __amigaos4__
+struct LayersIFace    *ILayers        = NULL;
+struct CyberGfxIFace  *ICyberGfx      = NULL;
+struct SocketIFace    *ISocket        = NULL;
+struct UserGroupIFace *IUserGroup     = NULL;
+struct AmiSSLIFace    *IAmiSSL        = NULL;
+uint32 AmiSSL_initialized = FALSE;
+#else
+struct Library*        AslBase        = NULL;
+struct GfxBase*        GfxBase        = NULL;
+struct Library*        IFFParseBase   = NULL;
+struct Library*        IconBase       = NULL;
+struct Library*        KeymapBase     = NULL;
+struct KeyMapResource* KeymapResource = NULL;
+struct IntuitionBase*  IntuitionBase  = NULL;
+struct UtilityBase*    UtilityBase    = NULL;
+struct Library*        WorkbenchBase  = NULL;
+#endif
+struct Library*        CyberGfxBase   = NULL;
+struct Library*        LayersBase     = NULL;
 
 static const char template[] =
 "SERVER/A,USER/K,DOMAIN/K,PASSWORD/K,CLIENT/K,CONSOLE/S,FRENCH/S,"
 "NOENC=NOENCRYPTION/S,SHELL/K,DIR=DIRECTORY/K,LEFT/K/N,TOP/K/N,"
 "W=WIDTH/K/N,H=HEIGHT/K/N,D=DEPTH/K/N,PUBSCREEN/K,TITLE/K,"
 "FS=FULLSCREEN/S,SCREENMODE/K/N,AUDIO/K/N,REMOTEAUDIO/S,"
-"BITMAPSONLY/S,NOMOUSE/S,EXP=EXPERIENCE/K,RDP4/S";
+"BITMAPSONLY/S,NOMOUSE/S,EXP=EXPERIENCE/K,RDP4/S,KEYMAP/K/N";
+
+static const char wbtemplate[] =
+"SERVER/A/K,USER/K,DOMAIN/K,PASSWORD/K,CLIENT/K,CONSOLE/S,FRENCH/S,"
+"NOENC=NOENCRYPTION/S,SHELL/K,DIR=DIRECTORY/K,LEFT/K/N,TOP/K/N,"
+"W=WIDTH/K/N,H=HEIGHT/K/N,D=DEPTH/K/N,PUBSCREEN/K,TITLE/K,"
+"FS=FULLSCREEN/S,SCREENMODE/K/N,AUDIO/K/N,REMOTEAUDIO/S,"
+"BITMAPSONLY/S,NOMOUSE/S,EXP=EXPERIENCE/K,RDP4/S,KEYMAP/K/N,IGNORE/F";
 
 static LONG  def_size  = 0;
 static LONG  def_depth = 0;
 
-#define a_first_arg a_server
-static STRPTR a_server     = NULL;
-static STRPTR a_user       = NULL;
-static STRPTR a_domain     = NULL;
-static STRPTR a_password   = NULL;
-static STRPTR a_client     = NULL;
-static ULONG  a_console    = FALSE;
-static ULONG  a_french     = FALSE;
-static ULONG  a_noenc      = FALSE;
-static STRPTR a_shell      = NULL;
-static STRPTR a_dir        = NULL;
-static ULONG* a_left       = NULL;
-static ULONG* a_top        = NULL;
-static LONG*  a_width      = &def_size;
-static LONG*  a_height     = &def_size;
-static ULONG* a_depth      = &def_depth;
-static STRPTR a_pubscreen  = NULL;
-static STRPTR a_title      = NULL;
-static ULONG  a_fullscreen = FALSE;
-static ULONG* a_screenmode = NULL;
-static ULONG* a_audio      = NULL;
-static ULONG  a_remoteaudio = FALSE;
-static ULONG  a_bitmapsonly = FALSE;
-static ULONG  a_nomouse     = FALSE;
-static STRPTR a_experience  = "56K";
-static ULONG  a_rdp4        = FALSE;
+static struct
+{
+    STRPTR a_server;
+    STRPTR a_user;
+    STRPTR a_domain;
+    STRPTR a_password;
+    STRPTR a_client;
+    ULONG  a_console;
+    ULONG  a_french;
+    ULONG  a_noenc;
+    STRPTR a_shell;
+    STRPTR a_dir;
+    ULONG* a_left;
+    ULONG* a_top;
+    LONG*  a_width;
+    LONG*  a_height;
+    ULONG* a_depth;
+    STRPTR a_pubscreen;
+    STRPTR a_title;
+    ULONG  a_fullscreen;
+    ULONG* a_screenmode;
+    ULONG* a_audio;
+    ULONG  a_remoteaudio;
+    ULONG  a_bitmapsonly;
+    ULONG  a_nomouse;
+    STRPTR a_experience;
+    ULONG  a_rdp4;
+    ULONG* a_keymap;
+    STRPTR a_ignore;
+} a_args =
+{
+   NULL,
+   NULL,
+   NULL,
+   NULL,
+   NULL,
+   FALSE,
+   FALSE,
+   FALSE,
+   NULL,
+   NULL,
+   NULL,
+   NULL,
+   &def_size,
+   &def_size,
+   &def_depth,
+   NULL,
+   NULL,
+   FALSE,
+   NULL,
+   NULL,
+   FALSE,
+   FALSE,
+   FALSE,
+   "56K",
+   FALSE,
+   &def_depth,
+   NULL
+};
 
 static struct WBStartup*  wb_msg = NULL;
+
+
+// Windows keymap codes:
+// rdesktop-*/doc/keymap-names.txt
+// http://www.science.co.il/Language/Locale-Codes.asp
+//
+// Amiga keymap codes:
+// No idea. Mail me if the following table is incorrect!
+
+static struct {
+    char const* name;
+    int         win_code;
+} keymap_codes[] = {
+  { "1251Q_US_RUS",	0x00419 },		// ??? Russian
+  { "1251_GB1_RUS",	0x00419 },		// ??? Russian
+  { "1251_GB_RUS",	0x00419 },		// ??? Russian
+  { "a",		0x00409 },		// ??? 
+  { "be",		0x0080c },		// ??? French (Belgium)
+  { "br",		0x00416 },		// ??? Portuguese (Brazil)
+  { "br2",		0x00416 },		// ??? Portuguese (Brazil)
+  { "br3-ABNT2",	0x00416 },		// ??? Portuguese (Brazil)
+  { "cat",		0x00403 },		// ??? Catalan
+  { "cdn",		0x00c0c },		// French Canadian
+  { "ch1",		0x0100c },		// Swiss French
+  { "ch2",		0x00807 },		// Swiss German
+  { "d",		0x00407 },		// German (Standard)
+  { "d_pc",		0x00407 },		// German (Standard)
+  { "dk",		0x00406 },		// Danish
+  { "e",		0x00c0a },		// ??? Spanish (Modern)
+  { "f",		0x0040c },		// French
+  { "gb",		0x00809 },		// British
+  { "gr",		0x00408 },		// ??? Greek
+  { "i",		0x00410 },		// Italian
+  { "n",		0x00414 },		// Norwegian
+  { "oe",		0x00409 },		// ???
+  { "po",		0x00816 },		// Portuguese (Portugal)
+  { "Russian",		0x00419 },		// ??? Russian
+  { "s",		0x0041d },		// Swedish
+  { "si",		0x00409 },		// ???
+  { "su",		0x0040b },		// Finnish
+  { "türkçe",		0x0041f },		// ??? Turkish (Q type)
+  { "usa",		0x00409 },		// United States 101
+  { "usa0",		0x00409 },		// United States 101
+  { "usa1",		0x00409 },		// United States 101
+  { "usa2",		0x20409 },		// United States-Dvorak
+  { "usa3",		0x00409 },		// United States 101
+  { NULL, 		0       }
+};
 
 static Bool
 read_password(char *password, int size)
 {
-//	struct termios tios;
-  Bool ret = False;
-  int istty = 0;
+  Bool ret = False;  
   char *p;
 
-//	if (tcgetattr(STDIN_FILENO, &tios) == 0)
-  {
-    fprintf(stderr, "Password: ");
-//		tios.c_lflag &= ~ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    istty = 1;
-  }
+  fprintf(stderr, "Password: \e[8m");
 
   if (fgets(password, size, stdin) != NULL)
   {
@@ -163,12 +273,7 @@ read_password(char *password, int size)
       *p = 0;
   }
 
-  if (istty)
-  {
-//		tios.c_lflag |= ECHO;
-//		tcsetattr(STDIN_FILENO, TCSANOW, &tios);
-    fprintf(stderr, "\n");
-  }
+  fprintf(stderr, "\e[28m\n");
 
   return ret;
 }
@@ -186,7 +291,11 @@ parse_server_and_port(char *server)
   }
 }
 
-enum { UI_INIT = 1, RDPSND_INIT, RDPDR_INIT, RDP_CONNECT, UI_CREATE_WINDOW };
+enum { UI_INIT          = 1,
+       RDPSND_INIT      = 2,
+       RDPDR_INIT       = 4,
+       RDP_CONNECT      = 8,
+       UI_CREATE_WINDOW = 16};
 
 static int startup = 0;
 
@@ -197,30 +306,67 @@ cleanup(void)
   {
     FreeDiskObject( amiga_icon );
   }
-  
-  switch (startup)
-  {
-    case UI_CREATE_WINDOW:
-      cache_destroy();
-      ui_destroy_window();
 
-    case RDP_CONNECT:
-      DEBUG(("Disconnecting...\n"));
-      rdp_disconnect();
-
-    case RDPDR_INIT:
-    case RDPSND_INIT:
+  if (startup & RDPSND_INIT) {
 #ifdef WITH_RDPSND
       rdpsnd_deinit();
 #endif
-
-    case UI_INIT:
-      ui_deinit();
   }
 
+  if (startup & UI_CREATE_WINDOW) {
+    cache_destroy();
+    ui_destroy_window();
+  }
+
+  if (startup & RDP_CONNECT) {  
+    DEBUG(("Disconnecting...\n"));
+    rdp_disconnect();
+  }
+
+  if (startup & UI_INIT) {
+    ui_deinit();
+  }
+  
+#ifdef __amigaos4__
+  if (IAmiSSL)
+  {
+    struct Library *LibBase = ((struct Interface *)IAmiSSL)->Data.LibBase;
+
+    if (AmiSSL_initialized)
+    {
+       CleanupAmiSSL(TAG_DONE);
+    }
+    DropInterface((struct Interface *)IAmiSSL);
+    IAmiSSL = NULL;
+    CloseLibrary(LibBase);
+  }
+  if (ISocket)
+  {
+    struct Library *LibBase = ((struct Interface *)ISocket)->Data.LibBase;
+
+    DropInterface((struct Interface *)ISocket);
+    ISocket = NULL;
+    CloseLibrary(LibBase);
+  }
+  if (IUserGroup)
+  {
+    struct Library *LibBase = ((struct Interface *)IUserGroup)->Data.LibBase;
+
+    DropInterface((struct Interface *)IUserGroup);
+    IUserGroup = NULL;
+    CloseLibrary(LibBase);
+  }
+
+  if (ICyberGfx)
+  {
+     DropInterface((struct Interface *)ICyberGfx);
+     ICyberGfx = NULL;
+  }
+#endif
   CloseLibrary( CyberGfxBase );
   CyberGfxBase = NULL;
 
+#ifndef __amigaos4__
   CloseLibrary( AslBase );
   AslBase = NULL;
   
@@ -230,17 +376,29 @@ cleanup(void)
   CloseLibrary( (struct Library*) IntuitionBase );
   IntuitionBase = NULL;
 
+  CloseLibrary( IFFParseBase );
+  IFFParseBase = NULL;
+
   CloseLibrary( IconBase );
   IconBase = NULL;
+
+  CloseLibrary( KeymapBase );
+  KeymapBase = NULL;
+#endif
   
+#ifdef __amigaos4__
+  DropInterface((struct Interface *)ILayers);
+#endif
   CloseLibrary( LayersBase );
   LayersBase = NULL;
 
-  CloseLibrary( UtilityBase );
+#ifndef __amigaos4__
+  CloseLibrary( (struct Library*) UtilityBase );
   UtilityBase = NULL;
 
   CloseLibrary( WorkbenchBase );
   WorkbenchBase = NULL;
+#endif
 }
 
 
@@ -258,6 +416,9 @@ main(int argc, char *argv[])
   struct passwd *pw;
   uint32 flags;
   char *p;
+  struct Node* node;
+  struct KeyMap* default_keymap;
+  
 
   char pubscreen[64];
   struct RDArgs* rdargs = NULL;
@@ -266,6 +427,7 @@ main(int argc, char *argv[])
 
   atexit(cleanup);
 
+#ifndef __amigaos4__
   AslBase = OpenLibrary( AslName, 39 );
   
   if( AslBase == NULL )
@@ -282,6 +444,21 @@ main(int argc, char *argv[])
     return RETURN_FAIL;
   }
 
+  KeymapBase = OpenLibrary("keymap.library", 36);
+
+  if( KeymapBase == NULL )
+  {
+    error( "Unable to open '%s'.\n", "keymap.library" );
+  }
+
+  KeymapResource = OpenResource("keymap.resource"); 
+
+  if( KeymapResource == NULL )
+  {
+    error( "Unable to open '%s'.\n", "keymap.resource" );
+  }
+ 
+
   IconBase = OpenLibrary("icon.library", 0);
 
   if( IconBase == NULL )
@@ -289,6 +466,13 @@ main(int argc, char *argv[])
     error( "Unable to open '%s'.\n", "icon.library" );
   }
       
+  IFFParseBase = OpenLibrary("iffparse.library", 39);
+
+  if( IFFParseBase == NULL )
+  {
+    error( "Unable to open '%s'.\n", "iffparse.library" );
+  }
+
   IntuitionBase = (struct IntuitionBase*) OpenLibrary( "intuition.library", 39 );
   
   if( IntuitionBase == NULL )
@@ -296,8 +480,72 @@ main(int argc, char *argv[])
     error( "Unable to open '%s'.\n", "intuition.library" );
     return RETURN_FAIL;
   }
+#endif
+#ifdef __amigaos4__
+{
+  struct Library *LibBase;
+
+  LibBase = OpenLibrary("bsdsocket.library", 3L);
+  if (NULL != LibBase)
+  {
+     ISocket = (struct SocketIFace *)GetInterface(LibBase, "main", 1, NULL);
+     if (!ISocket) CloseLibrary(LibBase);
+  }
+  if (!LibBase || !ISocket)
+  {
+     error( "Unable to open '%s'.\n", "bsdsocket.library" );
+     return RETURN_FAIL;
+  }
+
+  LibBase = OpenLibrary("usergroup.library", 0L);
+  if (LibBase)
+  {
+     IUserGroup = (struct UserGroupIFace *)GetInterface(LibBase, "main", 1, NULL);
+     if (!IUserGroup) CloseLibrary(LibBase);
+  }
+  if (!LibBase || !IUserGroup)
+  {
+     error( "Unable to open '%s'.\n", "usergroup.library" );
+     return RETURN_FAIL;
+  }
+
+  LibBase = OpenLibrary("amissl.library", 1);
+  if (LibBase)
+  {
+     IAmiSSL = (struct AmiSSLIFace *)GetInterface(LibBase, "main", 1, NULL);
+     if (!IAmiSSL) CloseLibrary(LibBase);
+  }
+  if (!LibBase || !IAmiSSL)
+  {
+     error( "Unable to open '%s'.\n", "amissl.library" );
+     return RETURN_FAIL;
+  }
+
+  if (!InitAmiSSL(AmiSSL_Version, AmiSSL_CurrentVersion,
+                  AmiSSL_Revision, AmiSSL_CurrentRevision,
+                  /* AmiSSL_VersionOverride, TRUE,*/
+                  AmiSSL_SocketBase, ((struct Interface *)ISocket)->Data.LibBase,
+                  TAG_DONE))
+  {
+     AmiSSL_initialized = TRUE;
+  } else {
+     error( "Unable to initialize AmiSSL\n" );
+     return RETURN_FAIL;
+  }
+
+  SetErrnoPtr(&errno, 4);
+}
+#endif
 
   LayersBase = OpenLibrary( "layers.library", 39 );
+#ifdef __amigaos4__
+  ILayers = (struct LayersIFace *)GetInterface(LayersBase, "main", 1, NULL);
+  if (!ILayers)
+  {
+     CloseLibrary(LayersBase);
+     LayersBase = NULL;
+  }
+#endif
   
   if( LayersBase == NULL )
   {
@@ -306,7 +554,8 @@ main(int argc, char *argv[])
   }
 
 
-  UtilityBase = OpenLibrary( "utility.library", 37 );
+#ifndef __amigaos4__
+  UtilityBase = (struct UtilityBase*) OpenLibrary( "utility.library", 37 );
   
   if( UtilityBase == NULL )
   {
@@ -321,8 +570,20 @@ main(int argc, char *argv[])
     error( "Unable to open '%s'.\n", "workbench.library" );
     return RETURN_FAIL;
   }
+#endif
   
   CyberGfxBase = OpenLibrary( "cybergraphics.library", 40 );
+#ifdef __amigaos4__
+  if (CyberGfxBase)
+  {
+    ICyberGfx = (struct CyberGfxIFace *)GetInterface(CyberGfxBase, "main", 1, NULL);
+    if (!ICyberGfx)
+    {
+      CloseLibrary(CyberGfxBase);
+      CyberGfxBase = NULL;
+    }
+  }
+#endif
 
   // Don't care if we're unable to open it
 
@@ -338,7 +599,7 @@ main(int argc, char *argv[])
   pw = getpwuid(getuid());
   if ((pw != NULL) && (pw->pw_name != NULL))
   {
-    a_user = pw->pw_name;
+    a_args.a_user = pw->pw_name;
   }
 
   if (gethostname(fullhostname, sizeof(fullhostname)) != -1)
@@ -347,9 +608,28 @@ main(int argc, char *argv[])
     if (p != NULL)
       *p = 0;
 
-    a_client = fullhostname;
+    a_args.a_client = fullhostname;
   }
 
+  Forbid();
+  // According to RKRM, it's ok to check this against the keymap list
+  default_keymap = AskKeyMapDefault();
+
+  ForeachNode (&KeymapResource->kr_List, node) {
+    struct KeyMapNode* keymapnode = (struct KeyMapNode*) node;
+
+    if (default_keymap == &keymapnode->kn_KeyMap) {
+      int i;
+
+      for (i = 0; keymap_codes[i].name != NULL; ++i) {
+	if (Stricmp(keymapnode->kn_Node.ln_Name, keymap_codes[i].name) == 0) {
+	  keylayout = keymap_codes[i].win_code;
+	}
+      }
+    }
+  }
+  Permit();
+  
   if (argc == 0)
   {
     struct DiskObject* icon;
@@ -486,8 +766,13 @@ main(int argc, char *argv[])
 
     CurrentDir( cd );
   }
-  
-  rdargs = ReadArgs(template, (LONG*) &a_first_arg, rdargs);
+
+  if (0 == argc)
+  {
+     rdargs = ReadArgs(wbtemplate, (LONG*) &a_args, rdargs);
+  } else {
+     rdargs = ReadArgs(template, (LONG*)&a_args, rdargs);
+  }
 
   if (rdargs == NULL)
   {
@@ -499,79 +784,81 @@ main(int argc, char *argv[])
   }
 
   
-  if (a_user == NULL)
+  if (a_args.a_user == NULL)
   {
     error("Could not determine username.\nYou have to specify it manually.\n");
     rc = RETURN_ERROR;
   }
 
-  if (a_client == NULL)
+  if (a_args.a_client == NULL)
   {
     error("Could not determine client name.\nYou have to specify it manually.\n");
     rc = RETURN_ERROR;
   }
 
-  if (a_server != NULL) STRNCPY(server, a_server, sizeof(server));
-  if (a_user != NULL)   STRNCPY(g_username, a_user, sizeof(g_username));	
-  if (a_domain != NULL) STRNCPY(domain, a_domain, sizeof(domain));
-  if (a_shell != NULL)  STRNCPY(shell, a_shell, sizeof(shell));
-  if (a_dir != NULL)    STRNCPY(directory, a_dir, sizeof(directory));
-  if (a_password != NULL)
+  if (a_args.a_server != NULL) STRNCPY(server, a_args.a_server, sizeof(server));
+  if (a_args.a_user != NULL)   STRNCPY(g_username, a_args.a_user, sizeof(g_username));	
+  if (a_args.a_domain != NULL) STRNCPY(domain, a_args.a_domain, sizeof(domain));
+  if (a_args.a_shell != NULL)  STRNCPY(shell, a_args.a_shell, sizeof(shell));
+  if (a_args.a_dir != NULL)    STRNCPY(directory, a_args.a_dir, sizeof(directory));
+  if (a_args.a_password != NULL)
   {
-    STRNCPY(password, a_password, sizeof(password));
+    STRNCPY(password, a_args.a_password, sizeof(password));
     flags |= RDP_LOGON_AUTO;
   }
-  if (a_client != NULL) STRNCPY(hostname, a_client, sizeof(hostname));
+  if (a_args.a_client != NULL) STRNCPY(hostname, a_args.a_client, sizeof(hostname));
 
-  if (a_pubscreen != NULL)
+  if (a_args.a_pubscreen != NULL)
   {
-    STRNCPY(pubscreen, a_pubscreen, sizeof(pubscreen));
+    STRNCPY(pubscreen, a_args.a_pubscreen, sizeof(pubscreen));
     amiga_pubscreen_name = pubscreen;
   }
 
-  if (a_screenmode != NULL)
+  if (a_args.a_screenmode != NULL)
   {
-    amiga_screen_id = *a_screenmode;
-    a_fullscreen = TRUE;
+    amiga_screen_id = *a_args.a_screenmode;
+    a_args.a_fullscreen = TRUE;
   }
 
-  g_fullscreen      = a_fullscreen;
+  g_fullscreen      = a_args.a_fullscreen;
 
-  if (a_left != NULL) amiga_left = *a_left;
-  if (a_top != NULL)  amiga_top  = *a_top;
+  if (a_args.a_left != NULL) amiga_left = *a_args.a_left;
+  if (a_args.a_top != NULL)  amiga_top  = *a_args.a_top;
 
-  if (a_fullscreen && (a_left != NULL || a_top != NULL || a_pubscreen != NULL))
+  if (a_args.a_fullscreen && (a_args.a_left != NULL || a_args.a_top != NULL || a_args.a_pubscreen != NULL))
   {
     warning( "The LEFT, TOP and PUBSCREEN arguments are ignored in fullscreen mode.\n");
   }
 	
-  g_width           = *a_width;
-  g_height          = *a_height;
+  g_width           = *a_args.a_width;
+  g_height          = *a_args.a_height;
 	
-  g_orders          = ! a_bitmapsonly;
-  g_encryption      = ! a_french;
-  packet_encryption = ! a_noenc;
-  g_sendmotion      = ! a_nomouse;
+  g_orders          = ! a_args.a_bitmapsonly;
+  g_encryption      = ! a_args.a_french;
+  packet_encryption = ! a_args.a_noenc;
+  g_sendmotion      = ! a_args.a_nomouse;
 #ifdef WITH_RDPSND
-  if( a_audio != NULL) amiga_audio_unit = *a_audio;
+  if( a_args.a_audio != NULL) amiga_audio_unit = *a_args.a_audio;
 #endif
-  if (a_remoteaudio)
+  if (a_args.a_remoteaudio)
   {
     flags |= RDP_LOGON_LEAVE_AUDIO;
 
-    if (a_audio != NULL)
+    if (a_args.a_audio != NULL)
     {
       warning( "The AUDIO argument is ignored when REMOTEAUDIO is used.\n");
     }
   }
+#ifdef WITH_RDPSND
   else
   {
     g_rdpsnd = True;
   }
+#endif
 	
-  if( a_title != NULL) STRNCPY(g_title, a_title, sizeof(g_title));
+  if( a_args.a_title != NULL) STRNCPY(g_title, a_args.a_title, sizeof(g_title));
 
-  g_server_bpp = *a_depth;
+  g_server_bpp = *a_args.a_depth;
 
   if (g_server_bpp < 0 ||
       (g_server_bpp > 8 && g_server_bpp != 16 && g_server_bpp != 15
@@ -581,39 +868,41 @@ main(int argc, char *argv[])
     rc = RETURN_ERROR;
   }
 
-  if (a_experience != NULL)
+  if (a_args.a_experience != NULL)
   {
-    toupper_str(a_experience);
+    toupper_str(a_args.a_experience);
 		
-    if (strcmp("28K8", a_experience) == 0)
+    if (strcmp("28K8", a_args.a_experience) == 0)
     {
       g_rdp5_performanceflags =
 	RDP5_NO_WALLPAPER | RDP5_NO_FULLWINDOWDRAG |
 	RDP5_NO_MENUANIMATIONS | RDP5_NO_THEMING;
     }
-    else if (strcmp("56K", a_experience) == 0)
+    else if (strcmp("56K", a_args.a_experience) == 0)
     {
       g_rdp5_performanceflags =
 	RDP5_NO_WALLPAPER | RDP5_NO_FULLWINDOWDRAG |
 	RDP5_NO_MENUANIMATIONS;
     }
-    else if (strcmp("DSL", a_experience) == 0)
+    else if (strcmp("DSL", a_args.a_experience) == 0)
     {
       g_rdp5_performanceflags = RDP5_NO_WALLPAPER;
     }
-    else if (strcmp("LAN", a_experience) == 0)
+    else if (strcmp("LAN", a_args.a_experience) == 0)
     {
       g_rdp5_performanceflags = RDP5_DISABLE_NOTHING;
     }
     else
     {
-      error("Illegal EXPERIENCE value: %s\n", a_experience);
+      error("Illegal EXPERIENCE value: %s\n", a_args.a_experience);
       rc = RETURN_ERROR;
     }
   }
 		
-  g_console_session = a_console;
-  g_use_rdp5 = ! a_rdp4;
+  g_console_session = a_args.a_console;
+  g_use_rdp5 = ! a_args.a_rdp4;
+
+  if (a_args.a_keymap != NULL) keylayout = *a_args.a_keymap;
 
   if (server[0] == 0)
   {
@@ -680,22 +969,22 @@ main(int argc, char *argv[])
   if (!ui_init())
     return RETURN_FAIL;
 
-  startup = UI_INIT;
+  startup |= UI_INIT;
 	
 #ifdef WITH_RDPSND
   if (g_rdpsnd)
   {
     rdpsnd_init();
-    startup = RDPSND_INIT;
+    startup |= RDPSND_INIT;
   }
 #endif
   rdpdr_init();
-  startup = RDPDR_INIT;
+  startup |= RDPDR_INIT;
 
   if (!rdp_connect(server, flags, domain, password, shell, directory))
     return RETURN_FAIL;
 
-  startup = RDP_CONNECT;
+  startup |= RDP_CONNECT;
 	
   /* By setting encryption to False here, we have an encrypted login 
      packet but unencrypted transfer of other packets */
@@ -708,7 +997,7 @@ main(int argc, char *argv[])
   cache_create();
   if (ui_create_window())
   {
-    startup = UI_CREATE_WINDOW;
+    startup |= UI_CREATE_WINDOW;
     rdp_retval = rdp_main_loop();
   }
 	
@@ -717,6 +1006,9 @@ main(int argc, char *argv[])
   else
     return RETURN_WARN;
 }
+
+void
+amiga_req(char* prefix, char* txt);
 
 static void
 showmsg(char* prefix, char* format, va_list ap)
@@ -732,14 +1024,6 @@ showmsg(char* prefix, char* format, va_list ap)
   }
   else
   {
-    struct EasyStruct es =  {
-      sizeof (struct EasyStruct),
-      0,
-      (STRPTR) "RDesktop",
-      (STRPTR) "%s: %s",
-      "OK"
-    };
-    ULONG args[] = { (ULONG) prefix, (ULONG) txt };
     int lf = strlen( txt ) - 1;
 
     if( lf >= 0 &&  txt[ lf ] == '\n' )
@@ -747,7 +1031,7 @@ showmsg(char* prefix, char* format, va_list ap)
       txt[ lf ] = '\0';
     }
     
-    EasyRequestArgs( NULL, &es, NULL, args );
+    amiga_req( prefix, txt );
   }
 }
 
@@ -783,3 +1067,23 @@ unimpl(char *format, ...)
   showmsg( "NOT IMPLEMENTED", format, ap );
   va_end(ap);
 }
+
+
+
+#ifdef __ixemul__
+
+/* This function is missing from ixemul.library */
+
+#include <stdio.h>
+#include <stdarg.h>
+
+void __eprintf(const char *format,...) /* for asserts */
+{
+  va_list args;
+  va_start(args,format);
+  vfprintf(stderr,format,args);
+  va_end(args);
+  abort();
+}
+
+#endif
