@@ -1,5 +1,5 @@
 # Process this file with autoconf to produce a configure script.
-AC_INIT(amiga_rdesktop, 1.3.1cvs-2004-04-16-amiga, martin@blom.org)
+AC_INIT(amiga_rdesktop, 1.4.1-2006-04-09-amiga, martin@blom.org)
 AC_CONFIG_SRCDIR([amiga_rdesktop.c])
 AC_CONFIG_HEADER([config.h])
 
@@ -79,6 +79,8 @@ AC_CHECK_HEADERS([newmouse.h devices/newmouse.h devices/rawkeycodes.h])
 			    
 # Checks for typedefs, structures, and compiler characteristics.
 AC_C_CONST
+AC_C_BIGENDIAN([AC_DEFINE([B_ENDIAN], [], [Big endian machine?])], 
+               [AC_DEFINE([L_ENDIAN], [], [Little endian machine?])])
 AC_TYPE_SIZE_T
 AC_HEADER_TIME
 
